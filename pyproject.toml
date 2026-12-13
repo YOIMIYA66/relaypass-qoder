@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "relaypass-qoder"
+dynamic = ["version"]
+description = "Qoder three-model (DeepSeek-Flash, GLM-5.4, Qwen4-Max) six-route companion extension built on top of neutral relaypass."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "relaypass-qoder contributors" }]
+keywords = ["relaypass", "qoder", "multi-agent", "cli", "code-review", "worktree", "agent-skills"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = ["relaypass>=1.6.0"]
+
+[project.urls]
+Homepage = "https://github.com/YOIMIYA66/relaypass-qoder"
+Repository = "https://github.com/YOIMIYA66/relaypass-qoder"
+Issues = "https://github.com/YOIMIYA66/relaypass-qoder/issues"
+Upstream = "https://github.com/YOIMIYA66/relaypass"
+
+[project.scripts]
+relaypass-qoder = "relaypass_qoder.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "relaypass_qoder.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["relaypass_qoder*"]
+
+[tool.setuptools.package-data]
+relaypass_qoder = ["profiles/*.toml", "prompts/*.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120

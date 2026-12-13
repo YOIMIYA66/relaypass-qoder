@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install lint and build tools
+        run: python -m pip install --upgrade pip ruff build
+      - name: Run Ruff
+        run: ruff check relaypass_qoder tests
+      - name: Build and verify packaged data files
+        run: |
+          python -m build
+          python -c "import glob, zipfile; wheels = glob.glob('dist/*.whl'); sdists = glob.glob('dist/*.tar.gz'); assert wheels and sdists; names = set(zipfile.ZipFile(wheels[0]).namelist()); required = {'relaypass_qoder/profiles/qoder-cn-flagships.toml', 'relaypass_qoder/prompts/executor.md', 'relaypass_qoder/prompts/reviewer.md'}; assert required <= names, f'missing {required - names}'"
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install package and pytest
+        run: python -m pip install --upgrade pip pytest && python -m pip install -e .
+      - name: Run test suite
+        run: python -B -X utf8 -m pytest -q --tb=line
+      - name: Non-editable wheel smoke test
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/rp-qoder-smoke"
+          VENV="$RUNNER_TEMP/rp-qoder-smoke"
+          if [ -d "$VENV/Scripts" ]; then BIN="$VENV/Scripts"; else BIN="$VENV/bin"; fi
+          "$BIN/python" -m pip install --upgrade pip
+          "$BIN/python" -m pip install .
+          "$BIN/relaypass-qoder" --version
+          "$BIN/relaypass-qoder" routes | "$BIN/python" -c "import json, sys; d = json.loads(sys.stdin.read()); assert d['policy']['max_concurrent'] == 6 and 'DeepSeek-Flash' in d['models'], d"
+          "$BIN/python" -c "from relaypass_qoder.router import _load_prompt_template; assert 'RELAY_STATUS' in _load_prompt_template('executor.md'); assert 'REVIEW_VERDICT' in _load_prompt_template('reviewer.md')"

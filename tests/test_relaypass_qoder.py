@@ -1,0 +1,2470 @@
+"""Comprehensive tests for relaypass-Qoder frozen invariants, routing, fallback breaker, and trial telemetry."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+from relaypass.adapters.base import BackendAdapter
+from relaypass.core import RelayError, RoundResult
+
+from relaypass_qoder.cli import main as cli_main
+from relaypass_qoder.config import (
+    ALLOWED_MODELS,
+    load_profile,
+    resolve_effort_strict,
+    resolve_max_concurrent,
+    validate_model_allowed,
+)
+from relaypass_qoder.router import (
+    _blocking_findings,
+    _build_fix_feedback,
+    _incremental_credits,
+    _parse_qoder_review,
+    load_trial_stats,
+    reply_task,
+    run_task,
+)
+
+
+def _init_repo(repo: Path) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test User"], check=True, capture_output=True)
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / "src" / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+
+class ScriptedQoderAdapter(BackendAdapter):
+    """Deterministic test double recording every model/effort/role/prompt invocation."""
+
+    name = "qoder"
+    supports_resume = True
+
+    def __init__(self, steps: list[dict[str, Any]]):
+        self.steps = list(steps)
+        self.calls: list[dict[str, Any]] = []
+
+    def probe(self, *, binary: str | None = None) -> dict[str, Any]:
+        return {"backend": "qoder", "available": True, "models": sorted(ALLOWED_MODELS)}
+
+    def resolve_model(self, model, effort, *, role, allow_opaque=False, binary=None):
+        return model or "DeepSeek-Flash", effort or "high"
+
+    def run_round(
+        self,
+        *,
+        prompt: str,
+        cwd: Path,
+        role: str,
+        model: str,
+        effort: str | None,
+        resume_session_id: str | None,
+        round_dir: Path,
+        timeout: int,
+        binary: str | None = None,
+        extra_tools: list[str] | None = None,
+        max_output_tokens: int | None = None,
+        max_model_request_retries: int | None = None,
+    ) -> RoundResult:
+        self.calls.append({
+            "role": role,
+            "model": model,
+            "effort": effort,
+            "resume_session_id": resume_session_id,
+            "timeout": timeout,
+            "prompt": prompt,
+        })
+        assert self.steps, f"Unexpected extra call: model={model}, role={role}"
+        step = self.steps.pop(0)
+        if "expect_model" in step:
+            assert model == step["expect_model"]
+        if "expect_role" in step:
+            assert role == step["expect_role"]
+        if "expect_effort" in step:
+            assert effort == step["expect_effort"]
+        for rel, content in (step.get("writes") or {}).items():
+            fp = cwd / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(content, encoding="utf-8", newline="\n")
+        if step.get("stdout_jsonl"):
+            round_dir.mkdir(parents=True, exist_ok=True)
+            (round_dir / "stdout.jsonl").write_text(step["stdout_jsonl"], encoding="utf-8")
+        if step.get("raise_code"):
+            raise RelayError(
+                step["raise_code"],
+                step.get("raise_msg", "simulated error"),
+                details=step.get("raise_details"),
+            )
+        return RoundResult(
+            backend="qoder",
+            model=model,
+            effort=effort,
+            role=role,
+            native_session_id=(
+                None
+                if step.get("no_session_id")
+                else (resume_session_id or step.get("session_id") or f"sess-{len(self.calls)}")
+            ),
+            response_text=step.get("response", "Done.\nRELAY_STATUS: DONE\nRELAY_SUMMARY: ok"),
+            exit_code=0,
+            duration_ms=100,
+            credits=step.get("credits", 1.0),
+            verified_effort=step.get("verified_effort", effort),
+            warnings=list(step.get("warnings") or []),
+        )
+
+
+def test_incremental_credits_deduplicates_cumulative_resume_totals():
+    seen: dict[str, float] = {}
+    assert _incremental_credits("session-a", 10.0, seen) == 10.0
+    assert _incremental_credits("session-a", 13.25, seen) == 3.25
+    assert _incremental_credits("session-a", 13.25, seen) == 0.0
+    assert _incremental_credits("session-a", 2.0, seen) == 2.0
+    assert _incremental_credits("session-b", 4.0, seen) == 4.0
+    assert _incremental_credits(None, 1.25, seen) == 1.25
+    assert _incremental_credits("session-a", None, seen) is None
+    assert _incremental_credits("session-a", True, seen) is None
+
+
+def test_contradictory_pass_fails_closed_but_p3_advisory_passes():
+    from relaypass_qoder.router import _parse_qoder_review
+
+    blocking = _parse_qoder_review(
+        "- **P1 — Missing authorization**: src/app.py:1\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: looks good"
+    )
+    assert blocking["verdict"] == "CHANGES_REQUESTED"
+    assert blocking["contradictory_pass"] is True
+    assert blocking["inferred"] is True
+    assert "Contradictory PASS" in blocking["summary"]
+
+    advisory = _parse_qoder_review(
+        "- **P3 — Optional naming tweak**: src/app.py:1\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: clean"
+    )
+    assert advisory["verdict"] == "PASS"
+    assert advisory["contradictory_pass"] is False
+
+
+def test_null_verified_effort_fails_even_without_warnings():
+    from relaypass_qoder.router import _verify_effort_post_round
+
+    result = RoundResult(
+        backend="qoder",
+        model="DeepSeek-Flash",
+        effort="high",
+        role="worker",
+        native_session_id="session-a",
+        response_text="done",
+        exit_code=0,
+        duration_ms=1,
+        verified_effort=None,
+        warnings=[],
+    )
+    with pytest.raises(RelayError) as exc:
+        _verify_effort_post_round(result, "high")
+    assert exc.value.code == "effort_unverified"
+
+
+def test_profile_loads_three_models_and_six_routes():
+    profile = load_profile()
+    assert set(profile.models) == ALLOWED_MODELS
+    assert ALLOWED_MODELS == frozenset({"DeepSeek-Flash", "GLM-5.4", "Qwen4-Max"})
+    assert set(profile.routes) == {
+        "security_and_review",
+        "explore_and_spec",
+        "scientific_core",
+        "frontend_and_scripts",
+        "perf_and_greenfield",
+        "backend_and_debug",
+    }
+    assert profile.policy.default_route == "backend_and_debug"
+    assert profile.policy.max_fix_rounds == 1
+    assert profile.models["DeepSeek-Flash"].timeout == 600
+    assert profile.models["GLM-5.4"].timeout == 1200
+    assert profile.models["Qwen4-Max"].timeout == 480
+    assert profile.models["DeepSeek-Flash"].supported_efforts == ("high", "max")
+    assert profile.models["DeepSeek-Flash"].hard_effort == "max"
+    assert profile.models["GLM-5.4"].supported_efforts == ("high",)
+    assert profile.models["GLM-5.4"].hard_effort == "high"
+    assert profile.models["Qwen4-Max"].hard_effort == "xhigh"
+    assert profile.models["DeepSeek-Flash"].default_effort == "high"
+
+
+def test_forbidden_models_and_unsupported_efforts_fail_loudly():
+    for bad in (
+        "Kimi-K3.1-Pro",
+        "MiniMax-M4",
+        "DeepSeek-V4-Pro",
+        "Step-5",
+        "MiMo-V2.6-Pro",
+        "GLM-5.3",
+        "Auto",
+        "Ultimate",
+        "极致",
+        "Sonus",
+    ):
+        with pytest.raises(RelayError) as exc:
+            validate_model_allowed(bad)
+        assert exc.value.code == "model_not_allowed"
+
+    profile = load_profile()
+    # Qwen4-Max rejects `max` loudly (empirically degrades to null on qodercli), accepts high/xhigh.
+    assert resolve_effort_strict(profile, "Qwen4-Max") == "high"
+    assert resolve_effort_strict(profile, "Qwen4-Max", hard=True) == "xhigh"
+    with pytest.raises(RelayError) as exc_q:
+        resolve_effort_strict(profile, "Qwen4-Max", requested="max")
+    assert exc_q.value.code == "unsupported_effort"
+
+    # DeepSeek-Flash defaults to high and accepts max via --hard, rejecting low/medium/xhigh loudly.
+    assert resolve_effort_strict(profile, "DeepSeek-Flash") == "high"
+    assert resolve_effort_strict(profile, "DeepSeek-Flash", hard=True) == "max"
+    for bad_eff in ("low", "medium", "xhigh"):
+        with pytest.raises(RelayError) as exc_ds:
+            resolve_effort_strict(profile, "DeepSeek-Flash", requested=bad_eff)
+        assert exc_ds.value.code == "unsupported_effort"
+
+    # GLM-5.4 locks strictly to `high` (rejects low/medium/max/xhigh loudly).
+    assert resolve_effort_strict(profile, "GLM-5.4") == "high"
+    assert resolve_effort_strict(profile, "GLM-5.4", hard=True) == "high"
+    for bad_eff in ("low", "medium", "max", "xhigh"):
+        with pytest.raises(RelayError) as exc_eff:
+            resolve_effort_strict(profile, "GLM-5.4", requested=bad_eff)
+        assert exc_eff.value.code == "unsupported_effort"
+
+
+def test_effort_downgrade_in_transcript_fails_loudly_without_fallback(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "expect_effort": "high",
+            "verified_effort": "max",  # simulates silent drift in transcript
+            "response": "Done.\nRELAY_STATUS: DONE",
+        }
+    ])
+    with pytest.raises(RelayError) as exc:
+        run_task(
+            cwd=repo,
+            brief="Build small button component",
+            task_type="frontend_and_scripts",
+            state_dir=tmp_path / "state",
+            trial_log_path=tmp_path / "trial.jsonl",
+            quiet=True,
+            adapter_factory=lambda: adapter,
+        )
+    assert exc.value.code == "effort_downgraded"
+    assert len(adapter.calls) == 1  # never silently fell back
+
+
+def test_skip_review_forbidden_on_scientific_core_and_security(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    for route in ("scientific_core", "security_and_review"):
+        with pytest.raises(RelayError) as exc:
+            run_task(
+                cwd=repo,
+                brief="Check metric",
+                task_type=route,
+                skip_review=True,
+                state_dir=tmp_path / "state",
+                quiet=True,
+                adapter_factory=lambda: ScriptedQoderAdapter([]),
+            )
+        assert exc.value.code == "skip_review_forbidden"
+
+
+def test_readonly_routes_enforce_tool_role_and_zero_diff_gate(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_role": "readonly",
+            "expect_effort": "high",
+            "writes": {"src/app.py": "rogue edit\n"},
+            "response": "Explored.\nRELAY_STATUS: DONE",
+        }
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Inspect repo",
+        task_type="explore_and_spec",
+        state_dir=tmp_path / "state",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        adapter_factory=lambda: adapter,
+    )
+    assert report["status"] == "GATE_FAILED"
+    assert report["touched_files"] == ["src/app.py"]
+    assert report["first_pass_ok"] is False
+
+
+def test_double_fallback_conflict_circuit_breaker(tmp_path: Path):
+    """In backend_and_debug: DeepSeek-Flash fails -> GLM succeeds -> Qwen fails -> fallback GLM conflicts -> ESCALATED_FALLBACK_CONFLICT."""
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    adapter = ScriptedQoderAdapter([
+        {"expect_model": "DeepSeek-Flash", "expect_role": "worker", "raise_code": "qoder_timeout"},
+        {
+            "expect_model": "GLM-5.4",
+            "expect_role": "worker",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Fixed.\nRELAY_STATUS: DONE\nRELAY_SUMMARY: fixed add()",
+        },
+        {"expect_model": "Qwen4-Max", "expect_role": "readonly", "raise_code": "qoder_nonzero_exit"},
+        # Must NOT have a 4th call to GLM-5.4!
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Fix add() bug",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        adapter_factory=lambda: adapter,
+    )
+    assert report["status"] == "ESCALATED_FALLBACK_CONFLICT"
+    assert report["review_status"] == "ESCALATED_FALLBACK_CONFLICT"
+    assert report["executor"]["model"] == "GLM-5.4"
+    assert report["executor"]["fallback_used"] is True
+    assert report["reviewer"] is None
+    assert len(adapter.calls) == 3  # GLM-5.4 was NEVER invoked as reviewer
+    assert report["touched_files"] == ["src/app.py"]
+    assert report["patch_path"] and Path(report["patch_path"]).is_file()
+    assert "app.py" in report["diff_stat"]
+    assert len(report["fallback_events"]) == 2
+    assert "double_fallback_conflict" in report["fallback_events"][1]["reason"]
+
+    stats = load_trial_stats(tmp_path / "trial.jsonl")
+    assert stats["total_runs"] == 1
+    assert stats["double_fallback_conflicts"] == 1
+    assert stats["total_fallback_events"] == 2
+
+
+def test_frontend_and_scripts_anti_self_review_auto_switches_to_glm(tmp_path: Path):
+    """In frontend_and_scripts: DeepSeek-Flash fails -> Qwen4-Max executes -> primary reviewer Qwen4-Max conflicts -> auto-switch to GLM-5.4."""
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    adapter = ScriptedQoderAdapter([
+        {"expect_model": "DeepSeek-Flash", "expect_role": "worker", "raise_code": "qoder_output_truncated"},
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_role": "worker",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Optimized.\nRELAY_STATUS: DONE\nRELAY_SUMMARY: optimized add",
+        },
+        {
+            "expect_model": "GLM-5.4",
+            "expect_role": "readonly",
+            "response": "Verified.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: clean optimization",
+        },
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Optimize add()",
+        task_type="frontend_and_scripts",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        adapter_factory=lambda: adapter,
+    )
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["review_status"] == "PASS"
+    assert report["executor"]["model"] == "Qwen4-Max"
+    assert report["reviewer"]["model"] == "GLM-5.4"
+    assert report["reviewer"]["fallback_used"] is True
+    assert report["first_pass_ok"] is True
+    assert report["fix_rounds"] == 0
+
+
+def test_guardrail_injection_and_max_one_fix_round_cap(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "GLM-5.4",
+            "expect_role": "worker",
+            "session_id": "glm-sess-1",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Implemented.\nRELAY_STATUS: DONE\nRELAY_SUMMARY: implemented",
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_role": "readonly",
+            "response": "## Findings\n- **P1 — Missing seed check**: src/app.py:1\n\nREVIEW_VERDICT: CHANGES_REQUESTED\nREVIEW_SUMMARY: add seed check",
+        },
+        {
+            "expect_model": "GLM-5.4",
+            "expect_role": "worker",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b  # seed ok\n"},
+            "response": "Fixed.\nRELAY_STATUS: DONE\nRELAY_SUMMARY: fixed seed check",
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_role": "readonly",
+            "response": "## Findings\n- **P2 — Still needs test**: src/app.py:1\n\nREVIEW_VERDICT: CHANGES_REQUESTED\nREVIEW_SUMMARY: still needs test",
+        },
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Update metric computation",
+        task_type="scientific_core",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        adapter_factory=lambda: adapter,
+    )
+    # Guardrail injected into both Stage 1 executor and Stage 2 reviewer prompts
+    assert "Gold labels" in adapter.calls[0]["prompt"]
+    assert "Gold labels" in adapter.calls[1]["prompt"]
+    # Fix round resumed the exact same GLM-5.4 session
+    assert adapter.calls[2]["resume_session_id"] == "glm-sess-1"
+    # Stopped strictly after 1 fix round
+    assert report["status"] == "ESCALATED_MAX_FIX_ROUNDS"
+    assert report["review_status"] == "CHANGES_REQUESTED"
+    assert report["fix_rounds"] == 1
+    assert report["first_pass_ok"] is False
+    assert any("Still needs test" in f for f in report["findings"])
+
+
+def test_cli_routes_stats_and_invalid_args_json_contract(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    rc = cli_main(["routes"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["policy"]["default_route"] == "backend_and_debug"
+    assert "DeepSeek-Flash" in out["models"]
+    assert "Kimi-K3.1-Pro" not in out["models"]
+    assert "MiniMax-M4" not in out["models"]
+
+    rc_bad = cli_main(["run", "--bogus-flag"])
+    assert rc_bad == 1
+    err = json.loads(capsys.readouterr().out)
+    assert err["error"]["code"] == "invalid_args"
+
+    rc_stats = cli_main(["stats", "--trial-log", str(tmp_path / "empty.jsonl")])
+    assert rc_stats == 0
+    st = json.loads(capsys.readouterr().out)
+    assert st["total_runs"] == 0
+
+    state_trial = tmp_path / "trial_metrics.jsonl"
+    state_trial.write_text(json.dumps({"run_id": "state-1", "status": "READY_FOR_COORDINATOR"}) + "\n", encoding="utf-8")
+    rc_state_stats = cli_main(["stats", "--state-dir", str(tmp_path / "state")])
+    assert rc_state_stats == 0
+    assert json.loads(capsys.readouterr().out)["total_runs"] == 1
+
+
+def test_executor_fallback_preserves_cumulative_delta_and_gates_partial_edits(tmp_path: Path):
+    """If Stage 1 primary writes files then times out, fallback must gate & export cumulative delta."""
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "src" / "extra.py").write_text("VALUE = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "add extra"], check=True, capture_output=True)
+
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "expect_role": "worker",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "raise_code": "qoder_timeout",
+        },
+        {
+            "expect_model": "GLM-5.4",
+            "expect_role": "worker",
+            "writes": {"src/extra.py": "VALUE = 2\n"},
+            "response": "Finished.\nRELAY_STATUS: DONE\nRELAY_SUMMARY: completed fallback edits",
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_role": "readonly",
+            "response": "Verified both files.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: both files look good",
+        },
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Update app.py and extra.py",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py", "src/extra.py"],
+        state_dir=tmp_path / "state",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        adapter_factory=lambda: adapter,
+    )
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["review_status"] == "PASS"
+    assert sorted(report["touched_files"]) == ["src/app.py", "src/extra.py"]
+    assert "src/app.py" in adapter.calls[2]["prompt"]
+    assert "src/extra.py" in adapter.calls[2]["prompt"]
+    assert report["patch_path"]
+    patch_txt = Path(report["patch_path"]).read_text(encoding="utf-8")
+    assert "src/app.py" in patch_txt and "src/extra.py" in patch_txt
+
+    # Partial out-of-allowlist edit from timed-out primary must STILL fail the mechanical gate after fallback.
+    repo2 = tmp_path / "repo2"
+    _init_repo(repo2)
+    adapter2 = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "expect_role": "worker",
+            "writes": {"src/forbidden.py": "oops = 1\n"},
+            "raise_code": "qoder_timeout",
+        },
+        {
+            "expect_model": "GLM-5.4",
+            "expect_role": "worker",
+            "response": "Done.\nRELAY_STATUS: DONE",
+        },
+    ])
+    report2 = run_task(
+        cwd=repo2,
+        brief="Touch only app.py",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state2",
+        trial_log_path=tmp_path / "trial2.jsonl",
+        quiet=True,
+        adapter_factory=lambda: adapter2,
+    )
+    assert report2["status"] == "GATE_FAILED"
+    assert "src/forbidden.py" in report2["touched_files"]
+
+
+def test_readonly_dual_audit_returns_changes_requested_without_fix_round(tmp_path: Path):
+    """Read-only routes (security_and_review) must never launch a code-edit fix round on CHANGES_REQUESTED."""
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "GLM-5.4",
+            "expect_role": "readonly",
+            "response": "Primary audit found bug in add().\nRELAY_STATUS: DONE\nRELAY_SUMMARY: primary audit done",
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_role": "readonly",
+            "response": "## Findings\n- **P1 — Wrong operator in add()**: src/app.py:2\n\nREVIEW_VERDICT: CHANGES_REQUESTED\nREVIEW_SUMMARY: fix operator in add()",
+        },
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Audit src/app.py for bugs",
+        task_type="security_and_review",
+        state_dir=tmp_path / "state",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        adapter_factory=lambda: adapter,
+    )
+    assert len(adapter.calls) == 2
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["review_status"] == "CHANGES_REQUESTED"
+    assert report["fix_rounds"] == 0
+    assert report["first_pass_ok"] is True
+    assert report["audit_delivered"] is True
+    assert report["review_pass_first_try"] is False
+    assert any("Wrong operator" in f for f in report["findings"])
+
+
+def test_template_echo_review_verdict_fails_closed():
+    from relaypass_qoder.router import _parse_qoder_review
+
+    res = _parse_qoder_review("Format:\nREVIEW_VERDICT: PASS | CHANGES_REQUESTED | BLOCKED\n")
+    assert res["verdict"] == "CHANGES_REQUESTED"
+    assert res["inferred"] is True
+    assert "template" in res["summary"].lower()
+
+    res_ok = _parse_qoder_review("All good.\nREVIEW_VERDICT: **PASS**\nREVIEW_SUMMARY: clean")
+    assert res_ok["verdict"] == "PASS"
+    assert res_ok["inferred"] is False
+
+
+def test_zero_turn_transient_502_retries_once_and_enriches_error(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    transient_details = {
+        "exit_code": 1,
+        "parsed": {"init_count": 0, "num_turns": 0, "credits": 0.0, "subtype": "error_during_execution"},
+    }
+    err_jsonl = json.dumps({"type": "result", "errors": ["API Error: models.list failed: HTTP 502"]}) + "\n"
+
+    # Case 1: Reviewer recovers on retry without burning fallback.
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "expect_role": "worker",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Fixed.\nRELAY_STATUS: DONE",
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_role": "readonly",
+            "stdout_jsonl": err_jsonl,
+            "raise_code": "qoder_nonzero_exit",
+            "raise_msg": "qodercli exited 1: ",
+            "raise_details": transient_details,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_role": "readonly",
+            "response": "Clean.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: recovered",
+        },
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state1",
+        trial_log_path=tmp_path / "trial1.jsonl",
+        quiet=True,
+        transient_retry_delay=0.0,
+        adapter_factory=lambda: adapter,
+    )
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["reviewer"]["model"] == "Qwen4-Max"
+    assert report["reviewer"]["fallback_used"] is False
+    assert report["fallback_events"] == []
+
+    # Case 2: Persistent 502 surfaces JSON errors detail in RelayReport.error.message.
+    adapter2 = ScriptedQoderAdapter([
+        {"expect_model": "Qwen4-Max", "stdout_jsonl": err_jsonl, "raise_code": "qoder_nonzero_exit", "raise_msg": "qodercli exited 1: ", "raise_details": transient_details},
+        {"expect_model": "Qwen4-Max", "stdout_jsonl": err_jsonl, "raise_code": "qoder_nonzero_exit", "raise_msg": "qodercli exited 1: ", "raise_details": transient_details},
+        {"expect_model": "DeepSeek-Flash", "stdout_jsonl": err_jsonl, "raise_code": "qoder_nonzero_exit", "raise_msg": "qodercli exited 1: ", "raise_details": transient_details},
+        {"expect_model": "DeepSeek-Flash", "stdout_jsonl": err_jsonl, "raise_code": "qoder_nonzero_exit", "raise_msg": "qodercli exited 1: ", "raise_details": transient_details},
+    ])
+    report2 = run_task(
+        cwd=repo,
+        brief="Inspect repo",
+        task_type="explore_and_spec",
+        state_dir=tmp_path / "state2",
+        trial_log_path=tmp_path / "trial2.jsonl",
+        quiet=True,
+        transient_retry_delay=0.0,
+        adapter_factory=lambda: adapter2,
+    )
+    assert report2["status"] == "ESCALATED_EXECUTOR_EXHAUSTED"
+    assert "HTTP 502" in report2["error"]["message"]
+
+
+def test_cli_numeric_bounds_bom_brief_and_no_review_alias(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    for bad_args in (
+        ["run", "--cwd", str(repo), "--brief", "x", "--timeout", "0"],
+        ["run", "--cwd", str(repo), "--brief", "x", "--max-output-tokens", "0"],
+        ["run", "--cwd", str(repo), "--brief", "x", "--max-model-request-retries", "-1"],
+    ):
+        rc = cli_main(bad_args)
+        assert rc == 1
+        assert json.loads(capsys.readouterr().out)["error"]["code"] == "invalid_args"
+
+    # --no-review alias hits the same skip_review_forbidden guard on scientific_core.
+    bf = tmp_path / "bom.md"
+    bf.write_bytes(b"\xef\xbb\xbfCheck metric\n")
+    rc2 = cli_main(["run", "--cwd", str(repo), "--task-type", "scientific_core", "--no-review", "--brief-file", str(bf)])
+    assert rc2 == 1
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "skip_review_forbidden"
+
+
+def test_reviewer_timeout_preserves_executor_budget_and_verify_json_saved(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "GLM-5.4",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Fixed.\nRELAY_STATUS: DONE",
+            "credits": 12.5,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "response": "Clean.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: ok",
+            "credits": 3.25,
+        },
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Fix add()",
+        task_type="perf_and_greenfield",
+        allow_globs=["src/app.py"],
+        verify_cmds=['python -c "print(\'verify ok\')"'],
+        reviewer_timeout_override=600,
+        state_dir=tmp_path / "state",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        adapter_factory=lambda: adapter,
+    )
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["primary_pass_ok"] is True
+    assert adapter.calls[0]["timeout"] == 1200
+    assert adapter.calls[1]["timeout"] == 600
+    assert report["artifacts"]["verify_log"] and Path(report["artifacts"]["verify_log"]).is_file()
+    vdata = json.loads(Path(report["artifacts"]["verify_log"]).read_text(encoding="utf-8"))
+    assert vdata["passed"] is True
+
+
+def test_fix_round_stops_on_need_input_blocked_and_recoverable_error(tmp_path: Path):
+    for status_tok in ("NEED_INPUT", "BLOCKED"):
+        repo = tmp_path / f"repo_{status_tok}"
+        _init_repo(repo)
+        extra = "RELAY_QUESTION: which spec?" if status_tok == "NEED_INPUT" else "RELAY_REASON: hard gate"
+        adapter = ScriptedQoderAdapter([
+            {
+                "expect_model": "DeepSeek-Flash",
+                "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+                "response": "Done.\nRELAY_STATUS: DONE",
+            },
+            {
+                "expect_model": "Qwen4-Max",
+                "response": "Need fix.\nREVIEW_VERDICT: CHANGES_REQUESTED\nREVIEW_SUMMARY: adjust",
+            },
+            {
+                "expect_model": "DeepSeek-Flash",
+                "response": f"Paused.\nRELAY_STATUS: {status_tok}\n{extra}",
+            },
+        ])
+        report = run_task(
+            cwd=repo,
+            brief="Fix add()",
+            task_type="backend_and_debug",
+            allow_globs=["src/app.py"],
+            state_dir=tmp_path / f"state_{status_tok}",
+            trial_log_path=tmp_path / f"trial_{status_tok}.jsonl",
+            quiet=True,
+            adapter_factory=lambda adapter=adapter: adapter,
+        )
+        assert report["status"] == status_tok
+        assert len(adapter.calls) == 3  # no extra reviewer call after NEED_INPUT/BLOCKED
+
+    # Recoverable RelayError during fix round finalizes cleanly instead of crashing uncaught.
+    repo_err = tmp_path / "repo_err"
+    _init_repo(repo_err)
+    tlog = tmp_path / "trial_err.jsonl"
+    adapter_err = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "response": "- **P1 — Wrong result**: src/app.py:2\nREVIEW_VERDICT: CHANGES_REQUESTED\nREVIEW_SUMMARY: bug",
+            "credits": 2.5,
+        },
+        {
+            "expect_model": "DeepSeek-Flash",
+            "raise_code": "qoder_timeout",
+            "raise_msg": "timed out in fix round",
+        },
+    ])
+    report_err = run_task(
+        cwd=repo_err,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state_err",
+        trial_log_path=tlog,
+        quiet=True,
+        adapter_factory=lambda: adapter_err,
+    )
+    assert report_err["status"] == "ESCALATED_EXECUTOR_EXHAUSTED"
+    assert report_err["error"]["code"] == "qoder_timeout"
+    assert report_err["review_status"] == "CHANGES_REQUESTED"
+    assert report_err["reviewer"]["credits"] == 2.5
+    assert report_err["review_summary"] == "bug"
+    assert any("Wrong result" in finding for finding in report_err["findings"])
+    assert report_err["attempts"][-1]["stage"] == "fix"
+    assert Path(report_err["artifacts"]["report_path"]).is_file()
+    assert load_trial_stats(tlog)["total_runs"] == 1
+
+
+def test_explicit_top_tier_effort_deferred_on_incompatible_fallback(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    # explore_and_spec primary is Qwen4-Max (supports xhigh), fallback is DeepSeek-Flash (high only).
+    ok_adapter = ScriptedQoderAdapter([
+        {"expect_model": "Qwen4-Max", "expect_effort": "xhigh", "response": "Explored.\nRELAY_STATUS: DONE"},
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Explore",
+        task_type="explore_and_spec",
+        effort="xhigh",
+        state_dir=tmp_path / "state_ok",
+        trial_log_path=tmp_path / "trial_ok.jsonl",
+        quiet=True,
+        adapter_factory=lambda: ok_adapter,
+    )
+    assert report["status"] == "READY_FOR_COORDINATOR"
+
+    fb_adapter = ScriptedQoderAdapter([
+        {"expect_model": "Qwen4-Max", "expect_effort": "xhigh", "raise_code": "qoder_timeout"},
+    ])
+    with pytest.raises(RelayError) as exc:
+        run_task(
+            cwd=repo,
+            brief="Explore",
+            task_type="explore_and_spec",
+            effort="xhigh",
+            state_dir=tmp_path / "state_fb",
+            trial_log_path=tmp_path / "trial_fb.jsonl",
+            quiet=True,
+            adapter_factory=lambda: fb_adapter,
+        )
+    assert exc.value.code == "unsupported_effort"
+    assert "--hard" in exc.value.message
+
+
+def test_duplicate_run_id_rejected_worktree_cleaned_and_job_json_revertable(tmp_path: Path):
+    from relaypass.runner import revert_job
+    from relaypass.store import JobStore
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    state = tmp_path / "state"
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "response": "Clean.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: ok",
+        },
+    ])
+    rep = run_task(
+        cwd=repo,
+        brief="Fix add()",
+        run_id="fixed-run-1",
+        allow_globs=["src/app.py"],
+        state_dir=state,
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        adapter_factory=lambda: adapter,
+    )
+    assert rep["status"] == "READY_FOR_COORDINATOR"
+    with pytest.raises(RelayError) as exc_dup:
+        run_task(
+            cwd=repo,
+            brief="Duplicate",
+            run_id="fixed-run-1",
+            state_dir=state,
+            trial_log_path=tmp_path / "trial.jsonl",
+            quiet=True,
+            adapter_factory=lambda: ScriptedQoderAdapter([]),
+        )
+    assert exc_dup.value.code == "job_exists"
+
+    # job.json lets neutral relaypass revert_job roll back touched files cleanly.
+    reverted = revert_job(JobStore(state), job_id="fixed-run-1", reason="test rollback")
+    assert reverted["state"] == "reverted"
+    assert (repo / "src" / "app.py").read_text(encoding="utf-8") == "def add(a, b):\n    return a - b\n"
+
+    # Unfinalized worktree is removed on non-recoverable exception (effort_downgraded).
+    wt_adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/app.py": "def add(a, b):\n    return a * b\n"},
+            "verified_effort": "low",
+            "response": "Done.\nRELAY_STATUS: DONE",
+        },
+    ])
+    with pytest.raises(RelayError) as exc_wt:
+        run_task(
+            cwd=repo,
+            brief="Worktree fail",
+            run_id="wt-fail-1",
+            use_worktree=True,
+            state_dir=state,
+            trial_log_path=tmp_path / "trial.jsonl",
+            quiet=True,
+            adapter_factory=lambda: wt_adapter,
+        )
+    assert exc_wt.value.code == "effort_downgraded"
+    assert not (state / "worktrees" / "wt-fail-1").exists()
+    wt_job = JobStore(state).load_job("wt-fail-1")
+    assert wt_job["state"] == "error"
+    assert wt_job["touched_files"] == ["src/app.py"]
+    assert wt_job["patch_path"] and Path(wt_job["patch_path"]).is_file()
+    assert "return a * b" in Path(wt_job["patch_path"]).read_text(encoding="utf-8")
+    wt_metric = json.loads((tmp_path / "trial.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert wt_metric["status"] == "ERROR"
+    assert wt_metric["error"]["code"] == "effort_downgraded"
+    assert wt_metric["attempts"][-1]["error_code"] == "effort_downgraded"
+    assert wt_metric["total_credits"] == 1.0
+
+
+def test_fallback_handoff_stage2_baseline_deny_prompts_and_telemetry(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    tlog = tmp_path / "trial.jsonl"
+    # Seed one legacy v0.1.0 record without primary_pass_ok/total_credits/version.
+    tlog.write_text(
+        json.dumps({
+            "timestamp": "2026-12-06T00:00:00+00:00",
+            "run_id": "legacy-1",
+            "task_type": "backend_and_debug",
+            "status": "READY_FOR_COORDINATOR",
+            "review_status": "PASS",
+            "first_pass_ok": True,
+            "fix_rounds": 0,
+            "wall_clock_ms": 1000,
+            "fallback_events": [{"stage": "executor", "reason": "qoder_timeout"}],
+        }) + "\n",
+        encoding="utf-8",
+    )
+
+    # Stage 1 primary writes partial edit and times out -> fallback prompt includes handoff note.
+    # Stage 2 primary writes rogue file and times out -> Stage 2 fallback catches it via hoisted before_stage2.
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "raise_code": "qoder_timeout",
+        },
+        {
+            "expect_model": "GLM-5.4",
+            "response": "Finished.\nRELAY_STATUS: DONE",
+            "credits": 10.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "writes": {"rogue_rev.txt": "bad\n"},
+            "raise_code": "qoder_timeout",
+        },
+    ])
+    # For backend_and_debug, DeepSeek-Flash->GLM then Qwen fails -> double_fallback_conflict before 4th call;
+    # test hoisted Stage 2 baseline directly on perf_and_greenfield (GLM -> Qwen reviewer writes & times out -> DeepSeek-Flash catches it).
+    rep1 = run_task(
+        cwd=repo,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        deny_globs=["secrets/**"],
+        state_dir=tmp_path / "s1",
+        trial_log_path=tlog,
+        quiet=True,
+        adapter_factory=lambda: adapter,
+    )
+    assert "[Fallback Handoff Note]" in adapter.calls[1]["prompt"]
+    assert "src/app.py" in adapter.calls[1]["prompt"]
+    assert "secrets/**" in adapter.calls[2]["prompt"]
+    assert rep1["primary_pass_ok"] is False
+    assert rep1["status"] == "GATE_FAILED"
+    assert "rogue_rev.txt" in rep1["touched_files"]
+    assert any("rogue_rev.txt" in finding for finding in rep1["findings"])
+
+    repo2 = tmp_path / "repo2"
+    _init_repo(repo2)
+    adapter2 = ScriptedQoderAdapter([
+        {
+            "expect_model": "GLM-5.4",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 8.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "writes": {"rogue_rev.txt": "bad\n"},
+            "raise_code": "qoder_timeout",
+        },
+        {
+            "expect_model": "DeepSeek-Flash",
+            "response": "Clean.\nREVIEW_VERDICT: PASS",
+            "credits": 2.0,
+        },
+    ])
+    rep2 = run_task(
+        cwd=repo2,
+        brief="Optimize add()",
+        task_type="perf_and_greenfield",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "s2",
+        trial_log_path=tlog,
+        quiet=True,
+        adapter_factory=lambda: adapter2,
+    )
+    assert rep2["status"] == "GATE_FAILED"
+    assert "rogue_rev.txt" in rep2["touched_files"]
+
+    # Read-only route includes deny_globs and sets first_pass_ok=False when verdict is inferred.
+    repo3 = tmp_path / "repo3"
+    _init_repo(repo3)
+    adapter3 = ScriptedQoderAdapter([
+        {"expect_model": "GLM-5.4", "response": "Audit done.\nRELAY_STATUS: DONE", "credits": 5.0},
+        {"expect_model": "Qwen4-Max", "response": "No verdict trailer here.", "credits": 1.5},
+        # One-turn clarification also omits a valid trailer; the fail-closed inferred verdict must persist.
+        {"expect_model": "Qwen4-Max", "response": "Still no verdict trailer.", "credits": 0.5},
+    ])
+    rep3 = run_task(
+        cwd=repo3,
+        brief="Security audit",
+        task_type="security_and_review",
+        deny_globs=["secrets/**"],
+        state_dir=tmp_path / "s3",
+        trial_log_path=tlog,
+        quiet=True,
+        adapter_factory=lambda: adapter3,
+    )
+    assert "secrets/**" in adapter3.calls[0]["prompt"]
+    assert "secrets/**" in adapter3.calls[1]["prompt"]
+    assert rep3["status"] == "READY_FOR_COORDINATOR"
+    assert rep3["inferred_verdict"] is True
+    assert rep3["first_pass_ok"] is False
+    assert rep3["primary_pass_ok"] is False
+
+    stats = load_trial_stats(tlog)
+    assert stats["total_runs"] == 4
+    assert stats["first_pass_ok_count"] == 1  # legacy-1 only
+    assert stats["primary_pass_ok_count"] == 0  # legacy-1 had a fallback
+    assert stats["total_credits"] == 27.0
+    assert stats["fallbacks_by_reason"]["qoder_timeout"] == 3
+    assert stats["runs_by_version"]["legacy"] == 1
+
+
+def test_enrich_qoder_error_ignores_non_dict_jsonl_and_uses_parsed_errors(tmp_path: Path):
+    from relaypass_qoder.router import _enrich_qoder_error
+
+    rdir = tmp_path / "r1"
+    rdir.mkdir()
+    (rdir / "stdout.jsonl").write_text(
+        json.dumps({"type": "result", "errors": ["upstream HTTP 502"]}) + "\n[1, 2, 3]\n\"str\"\n42\n{malformed-json\n",
+        encoding="utf-8",
+    )
+    exc = RelayError("qoder_nonzero_exit", "qodercli exited 1:")
+    out = _enrich_qoder_error(exc, rdir)
+    assert "upstream HTTP 502" in out.message
+
+    exc_parsed = RelayError(
+        "qoder_result_invalid",
+        "bad result",
+        details={"parsed": {"errors": ["from parsed"]}},
+    )
+    assert "from parsed" in _enrich_qoder_error(exc_parsed, tmp_path / "missing").message
+
+
+def test_unfinalized_error_records_partial_edits_and_telemetry_failure_preserves_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from relaypass.runner import revert_job
+    from relaypass.store import JobStore
+
+    import relaypass_qoder.router as rq_router
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    state = tmp_path / "state"
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/app.py": "def add(a, b):\n    return a * b\n"},
+            "verified_effort": "low",  # triggers non-recoverable effort_downgraded after writing
+            "response": "Done.\nRELAY_STATUS: DONE",
+        }
+    ])
+    with pytest.raises(RelayError) as exc:
+        run_task(
+            cwd=repo,
+            brief="Modify app.py",
+            run_id="err-partial-1",
+            state_dir=state,
+            trial_log_path=tmp_path / "trial.jsonl",
+            quiet=True,
+            adapter_factory=lambda: adapter,
+        )
+    assert exc.value.code == "effort_downgraded"
+    saved = JobStore(state).load_job("err-partial-1")
+    assert saved["state"] == "error"
+    assert saved["touched_files"] == ["src/app.py"]
+    assert saved["patch_path"] and Path(saved["patch_path"]).is_file()
+    reverted = revert_job(JobStore(state), job_id="err-partial-1", reason="undo partial")
+    assert reverted["state"] == "reverted"
+    assert (repo / "src" / "app.py").read_text(encoding="utf-8") == "def add(a, b):\n    return a - b\n"
+
+    # Telemetry append failure after job.json + relay_report.json write must NOT mark job error or drop worktree.
+    monkeypatch.setattr(rq_router, "_append_trial_metric", lambda *a, **kw: (_ for _ in ()).throw(OSError("lock denied")))
+    ok_adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "response": "Clean.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: ok",
+        },
+    ])
+    rep = run_task(
+        cwd=repo,
+        brief="Fix in worktree",
+        run_id="wt-metric-fail",
+        use_worktree=True,
+        allow_globs=["src/app.py"],
+        state_dir=state,
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        adapter_factory=lambda: ok_adapter,
+    )
+    assert rep["status"] == "READY_FOR_COORDINATOR"
+    assert JobStore(state).load_job("wt-metric-fail")["state"] == "ready_for_final_review"
+    assert (state / "worktrees" / "wt-metric-fail").is_dir()
+    revert_job(JobStore(state), job_id="wt-metric-fail", reason="cleanup")
+
+
+def test_reviewer_accumulation_and_failed_candidate_credits(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    tlog = tmp_path / "trial.jsonl"
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "raise_code": "qoder_nonzero_exit",
+            "raise_details": {"parsed": {"credits": 4.5}},
+        },
+        {
+            "expect_model": "GLM-5.4",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 6.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "response": "Needs fix.\nREVIEW_VERDICT: CHANGES_REQUESTED\nREVIEW_SUMMARY: tweak",
+            "credits": 2.0,
+        },
+        {
+            "expect_model": "GLM-5.4",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b  # ok\n"},
+            "response": "Tweaked.\nRELAY_STATUS: DONE",
+            "credits": 3.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "response": "Looks good.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: clean",
+            "credits": 1.5,
+        },
+    ])
+    rep = run_task(
+        cwd=repo,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state",
+        trial_log_path=tlog,
+        quiet=True,
+        adapter_factory=lambda: adapter,
+    )
+    assert rep["status"] == "READY_FOR_COORDINATOR"
+    assert rep["executor"]["credits"] == 9.0
+    assert rep["reviewer"]["credits"] == 3.5
+    assert rep["reviewer"]["duration_ms"] == 200
+    assert rep["failed_credits"] == 4.5
+    assert load_trial_stats(tlog)["total_credits"] == 17.0
+    assert len(rep["attempts"]) == 5
+    assert rep["attempts"][0]["outcome"] == "error"
+    assert rep["attempts"][0]["reported_credits"] == 4.5
+    assert rep["attempts"][0]["delta_credits"] == 4.5
+    assert rep["failed_duration_ms"] >= 0
+
+
+def test_exhausted_executor_and_reviewer_paths_convert_dirty_gates(tmp_path: Path):
+    repo_exec = tmp_path / "repo_exec"
+    _init_repo(repo_exec)
+    exec_adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/rogue.py": "bad = True\n"},
+            "raise_code": "qoder_timeout",
+        },
+        {"expect_model": "GLM-5.4", "raise_code": "qoder_timeout"},
+    ])
+    exec_report = run_task(
+        cwd=repo_exec,
+        brief="Fix only app.py",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state_exec",
+        trial_log_path=tmp_path / "trial_exec.jsonl",
+        quiet=True,
+        adapter_factory=lambda: exec_adapter,
+    )
+    assert exec_report["status"] == "GATE_FAILED"
+    assert exec_report["error"]["code"] == "gate_failed"
+    assert "src/rogue.py" in exec_report["touched_files"]
+    assert any("outside --allow" in finding for finding in exec_report["findings"])
+
+    repo_rev = tmp_path / "repo_rev"
+    _init_repo(repo_rev)
+    rev_adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "writes": {"rogue_rev.txt": "bad\n"},
+            "raise_code": "qoder_timeout",
+        },
+        {"expect_model": "GLM-5.4", "raise_code": "qoder_timeout"},
+    ])
+    rev_report = run_task(
+        cwd=repo_rev,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state_rev",
+        trial_log_path=tmp_path / "trial_rev.jsonl",
+        quiet=True,
+        adapter_factory=lambda: rev_adapter,
+    )
+    assert rev_report["status"] == "GATE_FAILED"
+    assert rev_report["error"]["code"] == "gate_failed"
+    assert "rogue_rev.txt" in rev_report["touched_files"]
+    assert any("Read-only" in finding for finding in rev_report["findings"])
+
+
+def test_resume_credit_delta_and_stateful_rereview_with_full_findings(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    long_defect = "missing sibling guard " + ("x" * 6200) + " END_MARKER"
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-cumulative",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 10.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "response": (
+                f"- **P1 — {long_defect}**: src/app.py:2\n"
+                "REVIEW_VERDICT: CHANGES_REQUESTED\nREVIEW_SUMMARY: sweep every guard"
+            ),
+            "credits": 2.0,
+        },
+        {
+            "expect_model": "DeepSeek-Flash",
+            "response": "Fixed all sites.\nRELAY_STATUS: DONE\nRELAY_SUMMARY: sibling guards fixed",
+            "credits": 12.5,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "response": "- **P3 — Optional comment**: src/app.py:1\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: resolved",
+            "credits": 1.5,
+        },
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        adapter_factory=lambda: adapter,
+    )
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["executor"]["credits"] == 12.5
+    assert report["reviewer"]["credits"] == 3.5
+    assert [a["delta_credits"] for a in report["attempts"]] == [10.0, 2.0, 2.5, 1.5]
+    assert report["attempts"][2]["reported_credits"] == 12.5
+    assert long_defect in adapter.calls[2]["prompt"]
+    assert "sweep all matching sibling sites" in adapter.calls[2]["prompt"]
+    assert "Prior Review & Fix Context" not in adapter.calls[1]["prompt"]
+    assert "Prior Review & Fix Context" in adapter.calls[3]["prompt"]
+    assert long_defect in adapter.calls[3]["prompt"]
+    assert "sibling guards fixed" in adapter.calls[3]["prompt"]
+
+
+def test_trial_stats_breakdowns_exclude_legacy_null_credits(tmp_path: Path):
+    path = tmp_path / "trial.jsonl"
+    rows = [
+        {
+            "run_id": "legacy",
+            "task_type": "backend_and_debug",
+            "status": "READY_FOR_COORDINATOR",
+            "review_status": "PASS",
+            "first_pass_ok": True,
+            "fix_rounds": 0,
+            "fallback_events": [],
+            "wall_clock_ms": 100,
+            "total_credits": None,
+        },
+        {
+            "version": "0.3.0",
+            "run_id": "write",
+            "task_type": "backend_and_debug",
+            "status": "READY_FOR_COORDINATOR",
+            "review_status": "PASS",
+            "first_pass_ok": True,
+            "primary_pass_ok": True,
+            "fix_rounds": 0,
+            "fallback_events": [],
+            "wall_clock_ms": 300,
+            "total_credits": 10.0,
+        },
+        {
+            "version": "0.3.0",
+            "run_id": "audit",
+            "task_type": "security_and_review",
+            "status": "READY_FOR_COORDINATOR",
+            "review_status": "CHANGES_REQUESTED",
+            "first_pass_ok": True,
+            "primary_pass_ok": True,
+            "fix_rounds": 0,
+            "fallback_events": [],
+            "wall_clock_ms": 500,
+            "total_credits": 20.0,
+        },
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    stats = load_trial_stats(path)
+    assert stats["total_runs"] == 3
+    assert stats["credits_coverage"] == 2
+    assert stats["total_credits"] == 30.0
+    assert stats["avg_credits"] == 15.0
+    assert stats["strict_pass_primary_count"] == 2
+    assert stats["strict_pass_primary_rate"] == round(2 / 3, 4)
+    assert stats["by_version"]["0.3.0"]["runs"] == 2
+    assert stats["by_version"]["0.3.0"]["credits_coverage"] == 2
+    assert stats["by_version"]["0.3.0"]["avg_credits"] == 15.0
+    assert stats["by_version"]["legacy"]["avg_credits"] is None
+    assert stats["by_route"]["backend_and_debug"]["strict_pass_primary_count"] == 2
+    assert stats["by_route"]["security_and_review"]["strict_pass_primary_count"] == 0
+    assert stats["by_route"]["security_and_review"]["ready_count"] == 1
+    assert stats["by_route"]["backend_and_debug"]["status_counts"] == {"READY_FOR_COORDINATOR": 2}
+
+
+def test_model_timeout_does_not_shrink_verify_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import relaypass_qoder.router as rq_router
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    seen_timeouts: list[int] = []
+    real_verify = rq_router.run_verify_commands
+
+    def recording_verify(cwd: Path, commands: list[str], *, timeout: int):
+        seen_timeouts.append(timeout)
+        return real_verify(cwd, commands, timeout=timeout)
+
+    monkeypatch.setattr(rq_router, "run_verify_commands", recording_verify)
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+        },
+        {"expect_model": "Qwen4-Max", "response": "Clean.\nREVIEW_VERDICT: PASS"},
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        verify_cmds=['python -c "print(\'ok\')"'],
+        timeout_override=30,
+        state_dir=tmp_path / "state",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        adapter_factory=lambda: adapter,
+    )
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert seen_timeouts == [300]
+    assert adapter.calls[0]["timeout"] == 30
+
+
+def test_verify_cmd_rejected_on_readonly_route_before_any_model_call(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    adapter = ScriptedQoderAdapter([])
+    with pytest.raises(RelayError) as exc:
+        run_task(
+            cwd=repo,
+            brief="Audit src/app.py",
+            task_type="security_and_review",
+            verify_cmds=["python -m pytest"],
+            state_dir=tmp_path / "state",
+            trial_log_path=tmp_path / "trial.jsonl",
+            quiet=True,
+            adapter_factory=lambda: adapter,
+        )
+    assert exc.value.code == "conflicting_args"
+    assert "security_and_review" in exc.value.message
+    assert adapter.calls == []
+
+
+def test_missing_executor_session_id_reports_fix_unavailable(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    adapter = ScriptedQoderAdapter([
+        {"expect_model": "DeepSeek-Flash", "no_session_id": True},
+        {
+            "expect_model": "Qwen4-Max",
+            "response": "- **P1 — Wrong operator**: src/app.py:2\nREVIEW_VERDICT: CHANGES_REQUESTED\nREVIEW_SUMMARY: fix add()",
+        },
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        adapter_factory=lambda: adapter,
+    )
+    assert len(adapter.calls) == 2
+    assert report["status"] == "ESCALATED_MAX_FIX_ROUNDS"
+    assert report["review_status"] == "CHANGES_REQUESTED"
+    assert report["fix_rounds"] == 0
+    assert report["error"]["code"] == "fix_unavailable"
+    assert "native_session_id is unavailable" in report["error"]["message"]
+    assert any("Wrong operator" in f for f in report["findings"])
+    assert report["reviewer"]["model"] == "Qwen4-Max"
+
+
+def test_v150_job_schema_stats_report_and_phase_events(tmp_path: Path):
+    from relaypass.report import generate_job_report
+    from relaypass.schemas import get_schema, validate_against_schema
+    from relaypass.stats import collect_stats
+    from relaypass.store import JobStore
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    state_dir = tmp_path / "state"
+    events: list[dict] = []
+    adapter = ScriptedQoderAdapter([
+        {"expect_model": "DeepSeek-Flash", "edit": ("src/app.py", "def add(a, b):\n    return a - b\n"), "credits": 10.0},
+        {
+            "expect_model": "Qwen4-Max",
+            "response": "- **P1 — Still subtracts**: src/app.py:2\nREVIEW_VERDICT: CHANGES_REQUESTED\nREVIEW_SUMMARY: fix operator",
+            "credits": 4.0,
+        },
+        {"expect_model": "DeepSeek-Flash", "edit": ("src/app.py", "def add(a, b):\n    return a + b\n"), "credits": 15.0},
+        {"expect_model": "Qwen4-Max", "response": "Looks good.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: verified", "credits": 3.0},
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        verify_cmds=['python -c "print(\'ok\')"'],
+        state_dir=state_dir,
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        on_event=events.append,
+        adapter_factory=lambda: adapter,
+    )
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["fix_rounds"] == 1
+
+    # 1. Phase events streamed and persisted to events.jsonl
+    names = [e["event"] for e in events]
+    assert names == [
+        "worker_started",
+        "gate_checked",
+        "verify_started",
+        "verify_completed",
+        "review_started",
+        "gate_checked",
+        "review_completed",
+        "fix_round_started",
+        "worker_started",
+        "gate_checked",
+        "verify_started",
+        "verify_completed",
+        "review_started",
+        "gate_checked",
+        "review_completed",
+        "completed",
+    ]
+    events_log = Path(report["artifacts"]["events_log"])
+    assert events_log.is_file()
+    persisted_events = [json.loads(ln) for ln in events_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert [e["event"] for e in persisted_events] == names
+
+    # 2. Persisted job.json validates against relaypass v1.5.0 job schema & powers stats/report
+    store = JobStore(state_dir)
+    job = store.load_job(report["run_id"])
+    assert validate_against_schema(job, get_schema("job")) == []
+    assert len(job["rounds"]) == 4
+    assert [r["kind"] for r in job["rounds"]] == ["start", "review", "reply", "review"]
+    assert job["last_verify"]["passed"] is True
+    assert job["last_review"]["verdict"] == "PASS"
+    # Credits must be deduplicated across resumed session (10 + 4 + (15-10) + 3 = 22)
+    assert job["credits_summary"]["total_credits"] == pytest.approx(22.0)
+
+    stats = collect_stats(store, backend="qoder")
+    assert stats["summary"]["total_jobs"] == 1
+    assert stats["summary"]["total_rounds"] == 4
+    assert stats["summary"]["total_credits"] == pytest.approx(22.0)
+
+    rendered = generate_job_report(store, report["run_id"], fmt="markdown")
+    assert "DeepSeek-Flash" in rendered["content"]
+    assert "Qwen4-Max" in rendered["content"]
+
+
+def test_cli_stream_events_and_store_stats(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    state_dir = tmp_path / "state"
+    trial_log = tmp_path / "trial.jsonl"
+    adapter = ScriptedQoderAdapter([
+        {"expect_model": "DeepSeek-Flash", "edit": ("src/app.py", "def add(a, b):\n    return a + b\n"), "credits": 8.0},
+        {"expect_model": "Qwen4-Max", "response": "LGTM.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: clean", "credits": 2.5},
+    ])
+    monkeypatch.setattr("relaypass_qoder.router.QoderAdapter", lambda: adapter)
+
+    rc = cli_main([
+        "run",
+        "--cwd", str(repo),
+        "--task-type", "backend_and_debug",
+        "--allow", "src/app.py",
+        "--brief", "Fix add()",
+        "--state-dir", str(state_dir),
+        "--trial-log", str(trial_log),
+        "--stream-events",
+    ])
+    assert rc == 0
+    captured = capsys.readouterr()
+    out_obj = json.loads(captured.out)
+    assert out_obj["status"] == "READY_FOR_COORDINATOR"
+    stderr_lines = [ln for ln in captured.err.splitlines() if ln.strip()]
+    assert stderr_lines, "expected NDJSON events on stderr"
+    parsed_events = [json.loads(ln) for ln in stderr_lines]
+    assert all(not ln.startswith("[relaypass-qoder]") for ln in stderr_lines)
+    assert parsed_events[0]["event"] == "worker_started"
+    assert parsed_events[-1]["event"] == "completed"
+
+    # stats --include-store --days 7 keeps default trial keys and adds store_telemetry
+    rc_stats = cli_main([
+        "stats",
+        "--state-dir", str(state_dir),
+        "--trial-log", str(trial_log),
+        "--include-store",
+        "--days", "7",
+    ])
+    assert rc_stats == 0
+    stats_out = json.loads(capsys.readouterr().out)
+    assert stats_out["total_runs"] == 1
+    assert stats_out["store_telemetry"]["summary"]["total_jobs"] == 1
+    assert stats_out["store_telemetry"]["summary"]["total_credits"] == pytest.approx(10.5)
+
+    # stats --store-format markdown --raw emits pure markdown without JSON wrapper
+    rc_md = cli_main([
+        "stats",
+        "--state-dir", str(state_dir),
+        "--store-format", "markdown",
+        "--raw",
+    ])
+    assert rc_md == 0
+    md_out = capsys.readouterr().out
+    assert "Relaypass" in md_out or "Jobs" in md_out
+    assert "qoder" in md_out
+
+
+# ---------------------------------------------------------------------------
+# v0.6.0 Rework & Non-Delivery Efficiency Pack
+# ---------------------------------------------------------------------------
+
+
+def test_blocking_findings_and_fix_feedback_strip_p3_advisories():
+    findings = [
+        "- **P0 — Data loss on retry**: src/app.py:10",
+        "- P1 — Missing authorization: src/app.py:22",
+        "* **P2 — Race window**: src/app.py:31",
+        "- **P3 — Naming nit**: src/app.py:3",
+        "- BLOCKER — Build broken",
+        "- HIGH — Unsafe handler",
+        "- MEDIUM — Inconsistent errors",
+        "- plain advisory without severity",
+    ]
+    expected = [findings[0], findings[1], findings[2], findings[4], findings[5], findings[6]]
+    assert _blocking_findings(findings) == expected
+
+    parsed = _parse_qoder_review(
+        "\n".join([*findings, "REVIEW_VERDICT: CHANGES_REQUESTED", "REVIEW_SUMMARY: mixed severities"])
+    )
+    assert parsed["verdict"] == "CHANGES_REQUESTED"
+    assert parsed["contradictory_pass"] is False
+    assert parsed["blocking_findings"] == expected
+    assert parsed["findings"][3] == findings[3]
+
+    p3_only = _parse_qoder_review(
+        "- **P3 — Naming nit**: src/app.py:3\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: clean"
+    )
+    assert p3_only["verdict"] == "PASS"
+    assert p3_only["contradictory_pass"] is False
+    assert p3_only["blocking_findings"] == []
+    assert p3_only["findings"] == ["- **P3 — Naming nit**: src/app.py:3"]
+
+    rev = RoundResult(
+        backend="qoder",
+        model="Qwen4-Max",
+        effort="high",
+        role="readonly",
+        native_session_id="rev-fix",
+        response_text="\n".join(findings) + "\nREVIEW_VERDICT: CHANGES_REQUESTED",
+        exit_code=0,
+        duration_ms=100,
+        credits=1.0,
+        verified_effort="high",
+        warnings=[],
+    )
+    feedback = _build_fix_feedback(rev, parsed, "Qwen4-Max")
+    assert "Data loss on retry" in feedback
+    assert "Missing authorization" in feedback
+    assert "Race window" in feedback
+    assert "Naming nit" not in feedback
+    assert "plain advisory" not in feedback
+    assert (
+        "Fix ONLY the blocking P0/P1/P2 defects above; do NOT spend turns refactoring or addressing "
+        "non-blocking P3 advisory suggestions." in feedback
+    )
+
+
+def _warm_rereview_steps(review_step: dict[str, Any], final_step: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-warm",
+            "writes": {"src/app.py": "def add(a, b):\n    return a * b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE\nRELAY_SUMMARY: implemented add",
+            "credits": 10.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-warm",
+            "response": (
+                "- **P1 — Multiplies instead of adds**: src/app.py:2\n"
+                "REVIEW_VERDICT: CHANGES_REQUESTED\nREVIEW_SUMMARY: use +"
+            ),
+            "credits": 2.0,
+        },
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Fixed.\nRELAY_STATUS: DONE\nRELAY_SUMMARY: switched operator to addition",
+            "credits": 12.5,
+        },
+        review_step,
+        final_step,
+    ]
+
+
+def test_stage2_warm_rereview_resumes_and_sends_incremental_fix_diff(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    events: list[dict] = []
+    adapter = ScriptedQoderAdapter(
+        _warm_rereview_steps(
+            {
+                "expect_model": "Qwen4-Max",
+                "response": "Resolved.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: prior finding resolved",
+                "credits": 3.5,
+            },
+            {},
+        )[:-1]
+    )
+    report = run_task(
+        cwd=repo,
+        brief="Implement add() correctly",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        on_event=events.append,
+        adapter_factory=lambda: adapter,
+    )
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["review_status"] == "PASS"
+    assert len(adapter.calls) == 4
+    assert adapter.calls[1]["resume_session_id"] is None
+    assert adapter.calls[3]["resume_session_id"] == "rev-warm"
+    assert adapter.calls[3]["role"] == "readonly"
+    warm_prompt = adapter.calls[3]["prompt"]
+    assert "## Prior Review & Fix Context (Warm Re-Review)" in warm_prompt
+    assert "Prior Blocking Findings Checklist" in warm_prompt
+    assert "Multiplies instead of adds" in warm_prompt
+    assert "switched operator to addition" in warm_prompt
+    assert "### Incremental Fix Diff (changes made during this fix round only)" in warm_prompt
+    assert "-    return a * b" in warm_prompt
+    assert "+    return a + b" in warm_prompt
+    assert "## Strict Anti-Goalpost-Shifting Rule" in warm_prompt
+    assert report["reviewer"]["credits"] == pytest.approx(3.5)
+    review_events = [e for e in events if e["event"] == "review_started"]
+    assert [e["resuming"] for e in review_events] == [False, True]
+
+
+def test_stage2_warm_rereview_degrades_to_cold_on_session_mismatch(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    events: list[dict] = []
+    adapter = ScriptedQoderAdapter(
+        _warm_rereview_steps(
+            {"expect_model": "Qwen4-Max", "raise_code": "qoder_session_mismatch"},
+            {
+                "expect_model": "Qwen4-Max",
+                "response": "Resolved.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: cold retry resolved",
+                "credits": 1.5,
+            },
+        )
+    )
+    report = run_task(
+        cwd=repo,
+        brief="Implement add() correctly",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        on_event=events.append,
+        adapter_factory=lambda: adapter,
+    )
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["review_status"] == "PASS"
+    assert len(adapter.calls) == 5
+    assert adapter.calls[3]["resume_session_id"] == "rev-warm"
+    assert adapter.calls[4]["resume_session_id"] is None
+    assert report["fallback_events"] == []
+    assert report["reviewer"]["fallback_used"] is False
+    review_events = [e for e in events if e["event"] == "review_started"]
+    assert [e["resuming"] for e in review_events] == [False, True, False]
+
+
+def test_stage1_prompt_injects_verify_cmds_and_fix_restates_scope(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    verify_cmd = "python -c \"print('ok')\""
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-verify",
+            "writes": {"src/app.py": "def add(a, b):\n    return a * b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 3.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "response": (
+                "- **P1 — Multiplies instead of adds**: src/app.py:2\n"
+                "REVIEW_VERDICT: CHANGES_REQUESTED\nREVIEW_SUMMARY: use +"
+            ),
+            "credits": 1.0,
+        },
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Fixed.\nRELAY_STATUS: DONE",
+            "credits": 4.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "response": "Resolved.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: resolved",
+            "credits": 1.5,
+        },
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Implement add() correctly",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        deny_globs=["secrets/**"],
+        verify_cmds=[verify_cmd],
+        state_dir=tmp_path / "state",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        adapter_factory=lambda: adapter,
+    )
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    stage1_prompt = adapter.calls[0]["prompt"]
+    assert "## Local Verification Commands (Run Before Finishing)" in stage1_prompt
+    assert verify_cmd in stage1_prompt
+    fix_prompt = adapter.calls[2]["prompt"]
+    assert "Restated scope rules (unchanged from Stage 1):" in fix_prompt
+    assert "Allowed file modifications (globs): src/app.py" in fix_prompt
+    assert "Forbidden paths (NEVER read/modify): secrets/**" in fix_prompt
+    assert "Local verification commands (must pass before finishing)" in fix_prompt
+    assert verify_cmd in fix_prompt
+
+
+def test_gate_failure_exposes_in_scope_and_out_of_scope_files(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {
+                "src/app.py": "def add(a, b):\n    return a + b\n",
+                "src/rogue.py": "ROGUE = True\n",
+            },
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 1.0,
+        },
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Implement add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        deny_globs=["secrets/**"],
+        state_dir=tmp_path / "state",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        adapter_factory=lambda: adapter,
+    )
+    assert report["status"] == "GATE_FAILED"
+    error = report["error"]
+    assert error["code"] == "gate_failed"
+    assert error["gate_details"]["in_scope_files"] == ["src/app.py"]
+    assert error["gate_details"]["out_of_scope_files"] == ["src/rogue.py"]
+
+
+def test_inferred_verdict_clarification_resolves_pass(tmp_path: Path):
+    from relaypass.store import JobStore
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    state_dir = tmp_path / "state"
+    events: list[dict] = []
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-clar",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE\nRELAY_SUMMARY: implemented addition",
+            "credits": 5.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-clar",
+            "response": "Review complete, no trailer emitted.",
+            "credits": 2.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "response": "REVIEW_VERDICT: PASS\nREVIEW_SUMMARY: clarification resolved",
+            "credits": 3.5,
+        },
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Implement add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=state_dir,
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        on_event=events.append,
+        adapter_factory=lambda: adapter,
+    )
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["review_status"] == "PASS"
+    assert report["inferred_verdict"] is False
+    assert adapter.calls[2]["resume_session_id"] == "rev-clar"
+    assert adapter.calls[2]["role"] == "readonly"
+    assert "omitted a valid final trailer" in adapter.calls[2]["prompt"]
+    assert report["reviewer"]["credits"] == pytest.approx(3.5)
+    completed = [e for e in events if e["event"] == "review_completed"]
+    assert completed[-1]["clarification"] is True
+    assert completed[-1]["verdict"] == "PASS"
+    job = JobStore(state_dir).load_job(report["run_id"])
+    assert [r["kind"] for r in job["rounds"]] == ["start", "review", "review_clarify"]
+    assert job["last_review"]["verdict"] == "PASS"
+
+
+def test_inferred_verdict_clarification_cannot_override_blocking_findings(tmp_path: Path):
+    from relaypass.store import JobStore
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    state_dir = tmp_path / "state"
+    events: list[dict] = []
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "GLM-5.4",
+            "session_id": "glm-audit",
+            "response": "Audit complete.\nRELAY_STATUS: DONE\nRELAY_SUMMARY: audited auth",
+            "credits": 4.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-sec",
+            "response": "- **P1 — Hardcoded credential**: src/app.py:1\nAudit narrative without trailer.",
+            "credits": 2.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "response": "REVIEW_VERDICT: PASS\nREVIEW_SUMMARY: everything fine",
+            "credits": 3.0,
+        },
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Security audit",
+        task_type="security_and_review",
+        state_dir=state_dir,
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        on_event=events.append,
+        adapter_factory=lambda: adapter,
+    )
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["review_status"] == "CHANGES_REQUESTED"
+    assert report["inferred_verdict"] is True
+    assert any("Hardcoded credential" in f for f in report["findings"])
+    assert adapter.calls[2]["resume_session_id"] == "rev-sec"
+    completed = [e for e in events if e["event"] == "review_completed"]
+    assert completed[-1]["clarification"] is True
+    assert completed[-1]["verdict"] == "CHANGES_REQUESTED"
+    job = JobStore(state_dir).load_job(report["run_id"])
+    assert [r["kind"] for r in job["rounds"]] == ["start", "review", "review_clarify"]
+    assert job["last_review"]["verdict"] == "CHANGES_REQUESTED"
+    assert "Contradictory PASS" in job["last_review"]["summary"]
+
+
+def test_inferred_verdict_clarification_recoverable_failure_keeps_fail_closed(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "GLM-5.4",
+            "session_id": "glm-audit-2",
+            "response": "Audit complete.\nRELAY_STATUS: DONE",
+            "credits": 4.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-sec-2",
+            "response": "- **P1 — Hardcoded credential**: src/app.py:1\nAudit narrative without trailer.",
+            "credits": 2.0,
+        },
+        {"expect_model": "Qwen4-Max", "raise_code": "qoder_timeout"},
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Security audit",
+        task_type="security_and_review",
+        state_dir=tmp_path / "state",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        adapter_factory=lambda: adapter,
+    )
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["review_status"] == "CHANGES_REQUESTED"
+    assert report["inferred_verdict"] is True
+    assert report["error"] is None
+    assert report["fallback_events"] == []
+    assert report["reviewer"]["fallback_used"] is False
+    assert len(adapter.calls) == 3
+    assert any("Hardcoded credential" in f for f in report["findings"])
+
+
+def test_reply_task_resumes_need_input_and_dedups_session_credits(tmp_path: Path):
+    from relaypass.schemas import get_schema, validate_against_schema
+    from relaypass.store import JobStore
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    state_dir = tmp_path / "state"
+    trial_log = tmp_path / "trial.jsonl"
+    first = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-reply-1",
+            "response": "Need clarification.\nRELAY_STATUS: NEED_INPUT\nRELAY_QUESTION: plus or minus?",
+            "credits": 10.0,
+        },
+    ])
+    initial = run_task(
+        cwd=repo,
+        brief="Implement add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=state_dir,
+        trial_log_path=trial_log,
+        quiet=True,
+        adapter_factory=lambda: first,
+    )
+    assert initial["status"] == "NEED_INPUT"
+    job_before = JobStore(state_dir).load_job(initial["run_id"])
+    assert job_before["task_type"] == "backend_and_debug"
+    assert job_before["route_skip_review"] is False
+
+    events: list[dict] = []
+    second = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE\nRELAY_SUMMARY: implemented addition",
+            "credits": 13.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "response": "Looks good.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: verified",
+            "credits": 2.0,
+        },
+    ])
+    report = reply_task(
+        run_id=initial["run_id"],
+        message="Use addition, not subtraction.",
+        state_dir=state_dir,
+        trial_log_path=trial_log,
+        quiet=True,
+        on_event=events.append,
+        adapter_factory=lambda: second,
+    )
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["review_status"] == "PASS"
+    assert second.calls[0]["resume_session_id"] == "ds-reply-1"
+    assert "## Coordinator Reply" in second.calls[0]["prompt"]
+    assert "Use addition, not subtraction." in second.calls[0]["prompt"]
+    assert report["executor"]["credits"] == pytest.approx(3.0)
+    assert report["attempts"][0]["reported_credits"] == pytest.approx(13.0)
+    assert report["attempts"][0]["delta_credits"] == pytest.approx(3.0)
+
+    job = JobStore(state_dir).load_job(initial["run_id"])
+    assert validate_against_schema(job, get_schema("job")) == []
+    assert job["state"] == "ready_for_final_review"
+    assert job["native_session_id"] == "ds-reply-1"
+    assert [r["kind"] for r in job["rounds"]] == ["start", "reply", "review"]
+    assert [r["round_index"] for r in job["rounds"]] == [1, 2, 3]
+    assert (state_dir / "jobs" / initial["run_id"] / "rounds" / "round_01" / "response.md").is_file()
+    assert (state_dir / "jobs" / initial["run_id"] / "rounds" / "round_02" / "response.md").is_file()
+    assert (state_dir / "jobs" / initial["run_id"] / "rounds" / "round_03" / "response.md").is_file()
+    assert job["task_type"] == "backend_and_debug"
+    assert job["route_skip_review"] is False
+    started = [e for e in events if e["event"] == "worker_started"]
+    assert [e["resuming"] for e in started] == [True]
+    assert events[-1]["event"] == "completed"
+    assert events[-1]["operation"] == "reply"
+
+
+def test_reply_task_rejects_gate_failed_terminal_and_session_gaps(tmp_path: Path):
+    from relaypass.runner import revert_job
+    from relaypass.store import JobStore
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    state_dir = tmp_path / "state"
+    trial_log = tmp_path / "trial.jsonl"
+
+    gate_adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/rogue.py": "bad\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 1.0,
+        },
+    ])
+    gate_report = run_task(
+        cwd=repo,
+        brief="Implement add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=state_dir,
+        trial_log_path=trial_log,
+        quiet=True,
+        adapter_factory=lambda: gate_adapter,
+    )
+    assert gate_report["status"] == "GATE_FAILED"
+    with pytest.raises(RelayError) as gate_exc:
+        reply_task(
+            run_id=gate_report["run_id"],
+            message="fix it",
+            state_dir=state_dir,
+            trial_log_path=trial_log,
+            quiet=True,
+            adapter_factory=lambda: ScriptedQoderAdapter([]),
+        )
+    assert gate_exc.value.code == "job_gate_failed"
+
+    no_sid_adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "no_session_id": True,
+            "response": "Need input.\nRELAY_STATUS: NEED_INPUT\nRELAY_QUESTION: which?",
+            "credits": 2.0,
+        },
+    ])
+    no_sid_report = run_task(
+        cwd=repo,
+        brief="Implement add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=state_dir,
+        trial_log_path=trial_log,
+        quiet=True,
+        adapter_factory=lambda: no_sid_adapter,
+    )
+    assert no_sid_report["status"] == "NEED_INPUT"
+    with pytest.raises(RelayError) as sid_exc:
+        reply_task(
+            run_id=no_sid_report["run_id"],
+            message="answer",
+            state_dir=state_dir,
+            trial_log_path=trial_log,
+            quiet=True,
+            adapter_factory=lambda: ScriptedQoderAdapter([]),
+        )
+    assert sid_exc.value.code == "session_unavailable"
+
+    with pytest.raises(RelayError) as empty_exc:
+        reply_task(
+            run_id=no_sid_report["run_id"],
+            message="   ",
+            state_dir=state_dir,
+            trial_log_path=trial_log,
+            quiet=True,
+            adapter_factory=lambda: ScriptedQoderAdapter([]),
+        )
+    assert empty_exc.value.code == "empty_message"
+
+    with pytest.raises(RelayError) as missing_exc:
+        reply_task(
+            run_id="qoder-does-not-exist",
+            message="hello",
+            state_dir=state_dir,
+            trial_log_path=trial_log,
+            quiet=True,
+            adapter_factory=lambda: ScriptedQoderAdapter([]),
+        )
+    assert missing_exc.value.code == "job_not_found"
+
+    term_adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-term",
+            "response": "Need input.\nRELAY_STATUS: NEED_INPUT\nRELAY_QUESTION: which?",
+            "credits": 2.0,
+        },
+    ])
+    term_report = run_task(
+        cwd=repo,
+        brief="Implement add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=state_dir,
+        trial_log_path=trial_log,
+        quiet=True,
+        adapter_factory=lambda: term_adapter,
+    )
+    assert term_report["status"] == "NEED_INPUT"
+    revert_job(JobStore(state_dir), job_id=term_report["run_id"], reason="test")
+    with pytest.raises(RelayError) as term_exc:
+        reply_task(
+            run_id=term_report["run_id"],
+            message="continue",
+            state_dir=state_dir,
+            trial_log_path=trial_log,
+            quiet=True,
+            adapter_factory=lambda: ScriptedQoderAdapter([]),
+        )
+    assert term_exc.value.code == "job_terminal"
+
+
+def test_cli_reply_resumes_need_input_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    state_dir = tmp_path / "state"
+    trial_log = tmp_path / "trial.jsonl"
+    first = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-cli-reply",
+            "response": "Need input.\nRELAY_STATUS: NEED_INPUT\nRELAY_QUESTION: which?",
+            "credits": 1.0,
+        },
+    ])
+    monkeypatch.setattr("relaypass_qoder.router.QoderAdapter", lambda: first)
+    rc_run = cli_main([
+        "run",
+        "--cwd", str(repo),
+        "--task-type", "backend_and_debug",
+        "--allow", "src/app.py",
+        "--brief", "Implement add()",
+        "--state-dir", str(state_dir),
+        "--trial-log", str(trial_log),
+        "--no-auto-prune",
+    ])
+    assert rc_run == 2
+    run_out = json.loads(capsys.readouterr().out)
+    assert run_out["status"] == "NEED_INPUT"
+
+    second = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 4.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "response": "LGTM.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: clean",
+            "credits": 1.0,
+        },
+    ])
+    monkeypatch.setattr("relaypass_qoder.router.QoderAdapter", lambda: second)
+    rc_reply = cli_main([
+        "reply", run_out["run_id"],
+        "--message", "Use addition.",
+        "--state-dir", str(state_dir),
+        "--trial-log", str(trial_log),
+        "--no-auto-prune",
+        "--stream-events",
+    ])
+    assert rc_reply == 0
+    captured = capsys.readouterr()
+    reply_out = json.loads(captured.out)
+    assert reply_out["status"] == "READY_FOR_COORDINATOR"
+    reply_events = [json.loads(ln) for ln in captured.err.splitlines() if ln.strip()]
+    assert reply_events[-1]["event"] == "completed"
+    assert reply_events[-1]["operation"] == "reply"
+    assert second.calls[0]["resume_session_id"] == "ds-cli-reply"
+
+
+def test_reply_keeps_worktree_and_reports_worktree_paths(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    state_dir = tmp_path / "state"
+    trial_log = tmp_path / "trial.jsonl"
+    first = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-wt-reply",
+            "response": "Need input.\nRELAY_STATUS: NEED_INPUT\nRELAY_QUESTION: which?",
+            "credits": 1.0,
+        },
+    ])
+    initial = run_task(
+        cwd=repo,
+        brief="Implement add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        use_worktree=True,
+        state_dir=state_dir,
+        trial_log_path=trial_log,
+        quiet=True,
+        adapter_factory=lambda: first,
+    )
+    assert initial["status"] == "NEED_INPUT"
+    assert initial["worktree_path"]
+    worktree_path = Path(initial["worktree_path"])
+
+    second = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 2.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "response": "LGTM.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: clean",
+            "credits": 1.0,
+        },
+    ])
+    report = reply_task(
+        run_id=initial["run_id"],
+        message="Use addition.",
+        state_dir=state_dir,
+        trial_log_path=trial_log,
+        quiet=True,
+        adapter_factory=lambda: second,
+    )
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["cwd"] == str(worktree_path)
+    assert report["worktree_path"] == str(worktree_path)
+    assert report["source_cwd"] == str(repo.resolve())
+    assert worktree_path.is_dir()
+
+
+def test_max_concurrent_policy_and_env_override(monkeypatch: pytest.MonkeyPatch):
+    profile = load_profile()
+    assert profile.policy.max_concurrent == 6
+    monkeypatch.delenv("RELAYPASS_QODER_MAX_CONCURRENT", raising=False)
+    assert resolve_max_concurrent(profile) == 6
+
+    monkeypatch.setenv("RELAYPASS_QODER_MAX_CONCURRENT", "8")
+    assert resolve_max_concurrent(profile) == 8
+
+    monkeypatch.setenv("RELAYPASS_QODER_MAX_CONCURRENT", "0")
+    with pytest.raises(RelayError) as exc:
+        resolve_max_concurrent(profile)
+    assert exc.value.code == "invalid_args"
+
+    monkeypatch.setenv("RELAYPASS_QODER_MAX_CONCURRENT", "abc")
+    with pytest.raises(RelayError) as exc2:
+        resolve_max_concurrent(profile)
+    assert exc2.value.code == "invalid_args"
+
+
+def test_deepseek_flash_hard_timeout_auto_widens_to_900s(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+
+    high_adapter = ScriptedQoderAdapter([
+        {"expect_model": "DeepSeek-Flash", "expect_effort": "high", "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"}},
+        {"expect_model": "Qwen4-Max", "response": "REVIEW_VERDICT: PASS\nREVIEW_SUMMARY: ok"},
+    ])
+    run_task(
+        cwd=repo,
+        brief="Fix add",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state_high",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        adapter_factory=lambda: high_adapter,
+    )
+    assert high_adapter.calls[0]["timeout"] == 600
+
+    hard_adapter = ScriptedQoderAdapter([
+        {"expect_model": "DeepSeek-Flash", "expect_effort": "max", "writes": {"src/app.py": "def add(a, b):\n    return a + b + 0\n"}},
+        {"expect_model": "Qwen4-Max", "response": "REVIEW_VERDICT: PASS\nREVIEW_SUMMARY: ok"},
+    ])
+    run_task(
+        cwd=repo,
+        brief="Fix add hard",
+        task_type="backend_and_debug",
+        hard=True,
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state_hard",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        adapter_factory=lambda: hard_adapter,
+    )
+    assert hard_adapter.calls[0]["timeout"] == 900
+
+    override_adapter = ScriptedQoderAdapter([
+        {"expect_model": "DeepSeek-Flash", "expect_effort": "max", "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"}},
+        {"expect_model": "Qwen4-Max", "response": "REVIEW_VERDICT: PASS\nREVIEW_SUMMARY: ok"},
+    ])
+    run_task(
+        cwd=repo,
+        brief="Fix add override",
+        task_type="backend_and_debug",
+        hard=True,
+        timeout_override=1050,
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state_ovr",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        adapter_factory=lambda: override_adapter,
+    )
+    assert override_adapter.calls[0]["timeout"] == 1050
+
+
+def test_content_gates_block_secrets_max_files_and_readonly_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    state_dir = tmp_path / "state"
+    trial_log = tmp_path / "trial.jsonl"
+
+    # Read-only route rejects content gates pre-flight.
+    with pytest.raises(RelayError) as ro_exc:
+        run_task(
+            cwd=repo,
+            brief="Read-only audit",
+            task_type="security_and_review",
+            block_secrets=True,
+            state_dir=state_dir,
+            trial_log_path=trial_log,
+            quiet=True,
+            adapter_factory=lambda: ScriptedQoderAdapter([]),
+        )
+    assert ro_exc.value.code == "conflicting_args"
+
+    # --block-secrets catches newly added synthetic AWS-style key pattern via CLI.
+    fake_aws = "AKIA" + "0123456789ABCDEF"
+    sec_adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/app.py": f"KEY = '{fake_aws}'\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 1.0,
+        },
+    ])
+    monkeypatch.setattr("relaypass_qoder.router.QoderAdapter", lambda: sec_adapter)
+    rc = cli_main([
+        "run",
+        "--cwd", str(repo),
+        "--task-type", "backend_and_debug",
+        "--allow", "src/app.py",
+        "--block-secrets",
+        "--max-files-changed", "2",
+        "--max-diff-lines", "50",
+        "--brief", "Write config",
+        "--state-dir", str(state_dir),
+        "--trial-log", str(trial_log),
+        "--no-auto-prune",
+    ])
+    assert rc == 5
+    sec_out = json.loads(capsys.readouterr().out)
+    assert sec_out["status"] == "GATE_FAILED"
+    assert any("aws_access_key" in v for v in sec_out["findings"])
+    assert fake_aws not in json.dumps(sec_out)
+
+    # Restore clean file, then verify max_files_changed persists across reply_task.
+    (repo / "src" / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    need_adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-cg-reply",
+            "response": "Need input.\nRELAY_STATUS: NEED_INPUT\nRELAY_QUESTION: how many files?",
+            "credits": 1.0,
+        },
+    ])
+    need_rep = run_task(
+        cwd=repo,
+        brief="Update code",
+        task_type="backend_and_debug",
+        allow_globs=["src/*.py"],
+        max_files_changed=1,
+        state_dir=state_dir,
+        trial_log_path=trial_log,
+        quiet=True,
+        adapter_factory=lambda: need_adapter,
+    )
+    assert need_rep["status"] == "NEED_INPUT"
+
+    reply_adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {
+                "src/app.py": "def add(a, b):\n    return a + b\n",
+                "src/extra.py": "EXTRA = 1\n",
+            },
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 2.0,
+        },
+    ])
+    rep2 = reply_task(
+        run_id=need_rep["run_id"],
+        message="Edit both files.",
+        state_dir=state_dir,
+        trial_log_path=trial_log,
+        quiet=True,
+        adapter_factory=lambda: reply_adapter,
+    )
+    assert rep2["status"] == "GATE_FAILED"
+    assert any("max_files_changed" in v or "2" in v for v in rep2["findings"])
+
+
