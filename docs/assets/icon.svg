@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="relaypass-qoder logo">
+  <defs>
+    <!-- Deep obsidian squircle background (visual sibling of relaypass) -->
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#141B34"/>
+      <stop offset="55%" stop-color="#0B1022"/>
+      <stop offset="100%" stop-color="#060814"/>
+    </linearGradient>
+
+    <!-- Ambient triad glows (cyan Flash, emerald GLM, indigo Qwen) -->
+    <radialGradient id="glowTop" cx="25%" cy="22%" r="54%">
+      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#22D3EE" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowRight" cx="80%" cy="48%" r="50%">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.15"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowBot" cx="42%" cy="84%" r="52%">
+      <stop offset="0%" stop-color="#818CF8" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#818CF8" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Crisp squircle glass rim -->
+    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#6366F1" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0.55"/>
+    </linearGradient>
+
+    <!-- Three-model orbital ring & Q-tail gradients -->
+    <linearGradient id="arcFlash" x1="15%" y1="20%" x2="85%" y2="35%">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="arcGlm" x1="85%" y1="35%" x2="62%" y2="88%">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="arcQwen" x1="60%" y1="88%" x2="15%" y2="32%">
+      <stop offset="0%" stop-color="#A78BFA"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+
+    <!-- Central mechanical gate core gradient -->
+    <linearGradient id="coreStroke" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="50%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="coreFill" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#C7D2FE"/>
+    </linearGradient>
+
+    <filter id="softGlow" x="-16%" y="-16%" width="132%" height="132%">
+      <feDropShadow dx="0" dy="5" stdDeviation="8" flood-color="#000000" flood-opacity="0.36"/>
+    </filter>
+  </defs>
+
+  <!-- Tightened squircle container -->
+  <rect x="10" y="10" width="492" height="492" rx="116" fill="url(#bgGrad)"/>
+  <rect x="10" y="10" width="492" height="492" rx="116" fill="url(#glowTop)"/>
+  <rect x="10" y="10" width="492" height="492" rx="116" fill="url(#glowRight)"/>
+  <rect x="10" y="10" width="492" height="492" rx="116" fill="url(#glowBot)"/>
+  <rect x="12" y="12" width="488" height="488" rx="114" fill="none" stroke="url(#rimGrad)" stroke-width="4"/>
+
+  <!-- Subtle precision orbital guide ring -->
+  <circle cx="256" cy="256" r="144" fill="none" stroke="#1E293B" stroke-width="2.5" stroke-dasharray="6 10" opacity="0.9"/>
+
+  <g filter="url(#softGlow)">
+    <!-- 3 segmented 100-deg relay arcs around R=144 forming a stylized Q-ring for the 3-model pool -->
+    <!-- Arc 1 (Top): DeepSeek-Flash (215 deg to 325 deg) -->
+    <path d="M 138 173 A 144 144 0 0 1 374 173"
+          fill="none" stroke="url(#arcFlash)" stroke-width="32" stroke-linecap="round"/>
+
+    <!-- Arc 2 (Bottom-Right): GLM-5.4 (355 deg to 105 deg) -->
+    <path d="M 399 243 A 144 144 0 0 1 219 395"
+          fill="none" stroke="url(#arcGlm)" stroke-width="32" stroke-linecap="round"/>
+
+    <!-- Arc 3 (Bottom-Left): Qwen4-Max (135 deg to 188 deg) -->
+    <path d="M 154 358 A 144 144 0 0 1 113 236"
+          fill="none" stroke="url(#arcQwen)" stroke-width="32" stroke-linecap="round"/>
+
+    <!-- Signature Q-tail slash emerging from bottom-right of the orbital ring -->
+    <path d="M 332 332 L 406 406"
+          fill="none" stroke="url(#arcGlm)" stroke-width="34" stroke-linecap="round"/>
+
+    <!-- Three triad routing anchor nodes on the clockwise leading tip of each arc -->
+    <circle cx="374" cy="173" r="14" fill="#38BDF8" stroke="#0B1022" stroke-width="5"/>
+    <circle cx="219" cy="395" r="14" fill="#34D399" stroke="#0B1022" stroke-width="5"/>
+    <circle cx="113" cy="236" r="14" fill="#A78BFA" stroke="#0B1022" stroke-width="5"/>
+
+    <!-- Central Mechanical Safety Gate diamond (inherited from relaypass) -->
+    <rect x="200" y="200" width="112" height="112" rx="24"
+          transform="rotate(45 256 256)"
+          fill="#0F172A"
+          stroke="url(#coreStroke)"
+          stroke-width="9"/>
+
+    <!-- Luminous gate core with bold crisp check -->
+    <rect x="223" y="223" width="66" height="66" rx="15"
+          transform="rotate(45 256 256)"
+          fill="url(#coreFill)"/>
+    <path d="M 235 257 L 249 271 L 278 241"
+          fill="none" stroke="#0B1022" stroke-width="10.5"
+          stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>
