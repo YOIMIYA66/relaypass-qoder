@@ -2926,6 +2926,8 @@ def test_extract_partial_stream_telemetry_prefers_error_details(tmp_path: Path):
 
 
 def test_transient_network_drop_warm_resumes_once_and_preserves_first_stdout(tmp_path: Path):
+    from relaypass.store import JobStore
+
     repo = tmp_path / "repo"
     _init_repo(repo)
     state = tmp_path / "state"
@@ -2977,9 +2979,452 @@ def test_transient_network_drop_warm_resumes_once_and_preserves_first_stdout(tmp
     assert any(e["event"] == "transient_resume_retry" for e in events)
 
     run_dir = Path(report["artifacts"]["run_dir"])
+    job = JobStore(state).load_job(report["run_id"])
+    assert [r["round_index"] for r in job["rounds"]] == [1, 2, 3]
+    assert [r["kind"] for r in job["rounds"]] == ["error", "start", "review"]
+
     first_round = run_dir / "rounds" / "round_01"
     assert (first_round / "stdout.jsonl").read_text(encoding="utf-8") == first_stdout
-    assert (first_round / "retry_resume").is_dir()
+    assert json.loads((first_round / "meta.json").read_text(encoding="utf-8"))["status"] == "error"
+    first_prompt = (first_round / "prompt.md").read_text(encoding="utf-8")
+    assert "Fix add()" in first_prompt
+    assert "Continue from where you left off" not in first_prompt
+    assert not (first_round / "retry_resume").exists()
+
+    retry_round = run_dir / "rounds" / "round_02"
+    assert "Continue from where you left off" in (retry_round / "prompt.md").read_text(encoding="utf-8")
+    assert (retry_round / "response.md").is_file()
+    review_round = run_dir / "rounds" / "round_03"
+    assert (review_round / "response.md").is_file()
+
+    assert Path(report["artifacts"]["executor_log"]).resolve() == (retry_round / "response.md").resolve()
+    assert Path(report["artifacts"]["reviewer_log"]).resolve() == (review_round / "response.md").resolve()
+    assert job["rounds"][1]["artifacts_dir"] == str(retry_round)
+    assert job["rounds"][2]["artifacts_dir"] == str(review_round)
+    assert job["last_review"]["round_index"] == 3
+
+    retry_events = [e for e in events if e["event"] == "transient_resume_retry"]
+    assert len(retry_events) == 1
+    assert retry_events[0]["failed_round_index"] == 1
+    assert retry_events[0]["round_index"] == 2
+    assert [e["round_index"] for e in events if e["event"] == "gate_checked"] == [2, 3]
+    review_events = [e for e in events if e["event"] in ("review_started", "review_completed")]
+    assert review_events and all(e["round_index"] == 3 for e in review_events)
+
+
+def test_reply_warm_resume_allocates_sequential_round_and_preserves_failed_artifacts(tmp_path: Path):
+    from relaypass.store import JobStore
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    state_dir = tmp_path / "state"
+    trial_log = tmp_path / "trial.jsonl"
+    first_stdout = json.dumps({"type": "assistant", "message": "reply before drop"}) + "\n"
+
+    first = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-gpt-reply",
+            "response": "Need input.\nRELAY_STATUS: NEED_INPUT\nRELAY_QUESTION: which target?",
+            "credits": 1.0,
+        },
+    ])
+    initial = run_task(
+        cwd=repo,
+        brief="Implement add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=state_dir,
+        trial_log_path=trial_log,
+        quiet=True,
+        adapter_factory=lambda: first,
+    )
+    assert initial["status"] == "NEED_INPUT"
+
+    events: list[dict[str, Any]] = []
+    reply_adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "expect_resume": "ds-gpt-reply",
+            "stdout_jsonl": first_stdout,
+            "raise_code": "qoder_nonzero_exit",
+            "raise_msg": "qodercli failed",
+            "raise_details": {
+                "native_session_id": "ds-gpt-reply",
+                "resumable": True,
+                "parsed": {"credits": 1.5, "errors": ["connect EACCES 127.0.0.1:443"]},
+            },
+        },
+        {
+            "expect_model": "DeepSeek-Flash",
+            "expect_resume": "ds-gpt-reply",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE\nRELAY_SUMMARY: implemented",
+            "credits": 2.5,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-gpt-reply",
+            "response": "LGTM.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: clean",
+            "credits": 3.0,
+        },
+    ])
+    report = reply_task(
+        run_id=initial["run_id"],
+        message="Use addition.",
+        state_dir=state_dir,
+        trial_log_path=trial_log,
+        quiet=True,
+        transient_retry_delay=0.0,
+        adapter_factory=lambda: reply_adapter,
+        on_event=events.append,
+    )
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["review_status"] == "PASS"
+
+    job = JobStore(state_dir).load_job(initial["run_id"])
+    assert [r["round_index"] for r in job["rounds"]] == [1, 2, 3, 4]
+    assert [r["kind"] for r in job["rounds"]] == ["start", "error", "reply", "review"]
+    assert job["credits_summary"]["total_credits"] == pytest.approx(5.5)
+
+    run_dir = Path(report["artifacts"]["run_dir"])
+    failed_round = run_dir / "rounds" / "round_02"
+    recovered_round = run_dir / "rounds" / "round_03"
+    review_round = run_dir / "rounds" / "round_04"
+
+    failed_meta = json.loads((failed_round / "meta.json").read_text(encoding="utf-8"))
+    assert failed_meta["status"] == "error"
+    assert failed_meta["credits"] == pytest.approx(0.5)
+    assert (failed_round / "stdout.jsonl").read_text(encoding="utf-8") == first_stdout
+    failed_prompt = (failed_round / "prompt.md").read_text(encoding="utf-8")
+    assert "Use addition." in failed_prompt
+    assert "Continue from where you left off" not in failed_prompt
+
+    recovered_prompt = (recovered_round / "prompt.md").read_text(encoding="utf-8")
+    assert "Continue from where you left off" in recovered_prompt
+    assert (recovered_round / "response.md").is_file()
+    recovered_summary = json.loads((recovered_round / "summary.json").read_text(encoding="utf-8"))
+    assert recovered_summary["round_index"] == 3
+    assert (review_round / "response.md").is_file()
+
+    assert Path(report["artifacts"]["executor_log"]).resolve() == (recovered_round / "response.md").resolve()
+    assert Path(report["artifacts"]["reviewer_log"]).resolve() == (review_round / "response.md").resolve()
+    assert job["last_review"]["round_index"] == 4
+
+    retry_events = [e for e in events if e["event"] == "transient_resume_retry"]
+    assert len(retry_events) == 1
+    assert retry_events[0]["failed_round_index"] == 2
+    assert retry_events[0]["round_index"] == 3
+    assert [e["round_index"] for e in events if e["event"] == "gate_checked"] == [3, 4]
+    assert [e["round_index"] for e in events if e["event"] == "review_started"] == [4]
+    assert [e["round_index"] for e in events if e["event"] == "review_completed"] == [4]
+
+
+def test_warm_resume_retry_failure_falls_back_with_sequential_rounds(tmp_path: Path):
+    from relaypass.store import JobStore
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    state_dir = tmp_path / "state"
+    trial_log = tmp_path / "trial.jsonl"
+    first_stdout = json.dumps({"type": "assistant", "message": "stage1 before drop"}) + "\n"
+    retry_stdout = json.dumps({"type": "assistant", "message": "warm retry before drop"}) + "\n"
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "stdout_jsonl": first_stdout,
+            "raise_code": "qoder_nonzero_exit",
+            "raise_msg": "qodercli failed",
+            "raise_details": {
+                "native_session_id": "ds-case-a",
+                "resumable": True,
+                "parsed": {"credits": 0.5, "errors": ["connect EACCES 127.0.0.1:443"]},
+            },
+        },
+        {
+            "expect_model": "DeepSeek-Flash",
+            "expect_resume": "ds-case-a",
+            "stdout_jsonl": retry_stdout,
+            "raise_code": "qoder_nonzero_exit",
+            "raise_msg": "qodercli failed",
+            "raise_details": {
+                "native_session_id": "ds-case-a",
+                "resumable": True,
+                "parsed": {"credits": 1.0, "errors": ["connect EACCES 127.0.0.1:443"]},
+            },
+        },
+        {
+            "expect_model": "GLM-5.4",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 2.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-case-a",
+            "response": "LGTM.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: clean",
+            "credits": 3.0,
+        },
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=state_dir,
+        trial_log_path=trial_log,
+        quiet=True,
+        transient_retry_delay=0.0,
+        adapter_factory=lambda: adapter,
+    )
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["review_status"] == "PASS"
+
+    job = JobStore(state_dir).load_job(report["run_id"])
+    assert [r["round_index"] for r in job["rounds"]] == [1, 2, 3, 4]
+    assert [r["kind"] for r in job["rounds"]] == ["error", "error", "start", "review"]
+    run_dir = Path(report["artifacts"]["run_dir"])
+    first_round = run_dir / "rounds" / "round_01"
+    retry_round = run_dir / "rounds" / "round_02"
+    assert (first_round / "stdout.jsonl").read_text(encoding="utf-8") == first_stdout
+    assert (retry_round / "stdout.jsonl").read_text(encoding="utf-8") == retry_stdout
+    first_meta = json.loads((first_round / "meta.json").read_text(encoding="utf-8"))
+    retry_meta = json.loads((retry_round / "meta.json").read_text(encoding="utf-8"))
+    assert first_meta["status"] == "error"
+    assert retry_meta["status"] == "error"
+    assert first_meta["credits"] == pytest.approx(0.5)
+    assert retry_meta["credits"] == pytest.approx(0.5)
+    first_prompt = (first_round / "prompt.md").read_text(encoding="utf-8")
+    retry_prompt = (retry_round / "prompt.md").read_text(encoding="utf-8")
+    assert "Continue from where you left off" not in first_prompt
+    assert "Continue from where you left off" in retry_prompt
+
+    assert sum(a["delta_credits"] for a in report["attempts"]) == pytest.approx(6.0)
+    assert job["credits_summary"]["total_credits"] == pytest.approx(6.0)
+    assert _last_trial_row(trial_log)["total_credits"] == pytest.approx(6.0)
+
+
+def test_reviewer_clarification_and_fix_warm_resume_preserve_failed_rounds(tmp_path: Path):
+    from relaypass.store import JobStore
+
+    # Case B1: Reviewer main-round transient drop recovers in a sequential round.
+    repo_rev = tmp_path / "repo_rev"
+    _init_repo(repo_rev)
+    rev_stdout = json.dumps({"type": "assistant", "message": "reviewer before drop"}) + "\n"
+    rev_adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-b1",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 1.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "stdout_jsonl": rev_stdout,
+            "raise_code": "qoder_nonzero_exit",
+            "raise_msg": "qodercli failed",
+            "raise_details": {
+                "native_session_id": "rev-b1",
+                "resumable": True,
+                "parsed": {"credits": 1.0, "errors": ["connect EACCES 127.0.0.1:443"]},
+            },
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_resume": "rev-b1",
+            "response": "LGTM.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: recovered",
+            "credits": 2.0,
+        },
+    ])
+    rev_events: list[dict[str, Any]] = []
+    rev_report = run_task(
+        cwd=repo_rev,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state_rev",
+        trial_log_path=tmp_path / "trial_rev.jsonl",
+        quiet=True,
+        transient_retry_delay=0.0,
+        adapter_factory=lambda: rev_adapter,
+        on_event=rev_events.append,
+    )
+    assert rev_report["status"] == "READY_FOR_COORDINATOR"
+    assert rev_report["review_status"] == "PASS"
+    rev_job = JobStore(tmp_path / "state_rev").load_job(rev_report["run_id"])
+    assert [r["round_index"] for r in rev_job["rounds"]] == [1, 2, 3]
+    rev_run_dir = Path(rev_report["artifacts"]["run_dir"])
+    rev_failed_dir = rev_run_dir / "rounds" / "round_02"
+    rev_recovered_dir = rev_run_dir / "rounds" / "round_03"
+    assert json.loads((rev_failed_dir / "meta.json").read_text(encoding="utf-8"))["status"] == "error"
+    assert (rev_failed_dir / "stdout.jsonl").read_text(encoding="utf-8") == rev_stdout
+    assert "Continue from where you left off" not in (rev_failed_dir / "prompt.md").read_text(encoding="utf-8")
+    assert "Continue from where you left off" in (rev_recovered_dir / "prompt.md").read_text(encoding="utf-8")
+    assert (rev_recovered_dir / "response.md").is_file()
+    assert rev_job["last_review"]["round_index"] == 3
+    assert Path(rev_report["artifacts"]["reviewer_log"]).resolve() == (rev_recovered_dir / "response.md").resolve()
+    rev_retry_events = [e for e in rev_events if e["event"] == "transient_resume_retry"]
+    assert len(rev_retry_events) == 1
+    assert rev_retry_events[0]["failed_round_index"] == 2
+    assert rev_retry_events[0]["round_index"] == 3
+    assert [e["round_index"] for e in rev_events if e["event"] == "gate_checked"] == [1, 3]
+    assert [e["round_index"] for e in rev_events if e["event"] == "review_completed"] == [3]
+
+    # Case B2: Clarification transient drop recovers in a sequential round.
+    repo_clar = tmp_path / "repo_clar"
+    _init_repo(repo_clar)
+    clar_stdout = json.dumps({"type": "assistant", "message": "clarification before drop"}) + "\n"
+    clar_adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-b2",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 1.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-b2",
+            "response": "Review narrative without trailer.",
+            "credits": 2.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_resume": "rev-b2",
+            "stdout_jsonl": clar_stdout,
+            "raise_code": "qoder_nonzero_exit",
+            "raise_msg": "qodercli failed",
+            "raise_details": {
+                "native_session_id": "rev-b2",
+                "resumable": True,
+                "parsed": {"credits": 3.0, "errors": ["connect EACCES 127.0.0.1:443"]},
+            },
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_resume": "rev-b2",
+            "response": "REVIEW_VERDICT: PASS\nREVIEW_SUMMARY: recovered after retry",
+            "credits": 4.0,
+        },
+    ])
+    clar_events: list[dict[str, Any]] = []
+    clar_report = run_task(
+        cwd=repo_clar,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state_clar",
+        trial_log_path=tmp_path / "trial_clar.jsonl",
+        quiet=True,
+        transient_retry_delay=0.0,
+        adapter_factory=lambda: clar_adapter,
+        on_event=clar_events.append,
+    )
+    assert clar_report["status"] == "READY_FOR_COORDINATOR"
+    assert clar_report["review_status"] == "PASS"
+    clar_job = JobStore(tmp_path / "state_clar").load_job(clar_report["run_id"])
+    assert [r["round_index"] for r in clar_job["rounds"]] == [1, 2, 3, 4]
+    clar_run_dir = Path(clar_report["artifacts"]["run_dir"])
+    clar_failed_dir = clar_run_dir / "rounds" / "round_03"
+    clar_recovered_dir = clar_run_dir / "rounds" / "round_04"
+    assert json.loads((clar_failed_dir / "meta.json").read_text(encoding="utf-8"))["status"] == "error"
+    assert (clar_failed_dir / "stdout.jsonl").read_text(encoding="utf-8") == clar_stdout
+    assert "Continue from where you left off" not in (clar_failed_dir / "prompt.md").read_text(encoding="utf-8")
+    assert "Continue from where you left off" in (clar_recovered_dir / "prompt.md").read_text(encoding="utf-8")
+    assert (clar_recovered_dir / "response.md").is_file()
+    assert json.loads((clar_recovered_dir / "summary.json").read_text(encoding="utf-8"))["round_index"] == 4
+    assert clar_job["last_review"]["round_index"] == 4
+    clar_retry_events = [e for e in clar_events if e["event"] == "transient_resume_retry"]
+    assert len(clar_retry_events) == 1
+    assert clar_retry_events[0]["failed_round_index"] == 3
+    assert clar_retry_events[0]["round_index"] == 4
+    clar_completed = [e for e in clar_events if e["event"] == "review_completed"]
+    assert clar_completed[-1]["round_index"] == 4
+    assert clar_completed[-1].get("clarification") is True
+
+    # Case B3: Fix-round transient drop recovers in a sequential round.
+    repo_fix = tmp_path / "repo_fix"
+    _init_repo(repo_fix)
+    fix_stdout = json.dumps({"type": "assistant", "message": "fix before drop"}) + "\n"
+    fix_adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-b3",
+            "writes": {"src/app.py": "def add(a, b):\n    return a * b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 1.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-b3",
+            "response": "- **P1 — Multiplies instead of adds**: src/app.py:2\nREVIEW_VERDICT: CHANGES_REQUESTED\nREVIEW_SUMMARY: use +",
+            "credits": 1.0,
+        },
+        {
+            "expect_model": "DeepSeek-Flash",
+            "expect_resume": "ds-b3",
+            "stdout_jsonl": fix_stdout,
+            "raise_code": "qoder_nonzero_exit",
+            "raise_msg": "qodercli failed",
+            "raise_details": {
+                "native_session_id": "ds-b3",
+                "resumable": True,
+                "parsed": {"credits": 2.0, "errors": ["connect EACCES 127.0.0.1:443"]},
+            },
+        },
+        {
+            "expect_model": "DeepSeek-Flash",
+            "expect_resume": "ds-b3",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Fixed.\nRELAY_STATUS: DONE",
+            "credits": 3.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_resume": "rev-b3",
+            "response": "Resolved.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: clean",
+            "credits": 4.0,
+        },
+    ])
+    fix_events: list[dict[str, Any]] = []
+    fix_report = run_task(
+        cwd=repo_fix,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state_fix",
+        trial_log_path=tmp_path / "trial_fix.jsonl",
+        quiet=True,
+        transient_retry_delay=0.0,
+        adapter_factory=lambda: fix_adapter,
+        on_event=fix_events.append,
+    )
+    assert fix_report["status"] == "READY_FOR_COORDINATOR"
+    assert fix_report["review_status"] == "PASS"
+    assert fix_report["fix_rounds"] == 1
+    fix_job = JobStore(tmp_path / "state_fix").load_job(fix_report["run_id"])
+    assert [r["round_index"] for r in fix_job["rounds"]] == [1, 2, 3, 4, 5]
+    assert [r["kind"] for r in fix_job["rounds"]] == ["start", "review", "error", "reply", "review"]
+    fix_run_dir = Path(fix_report["artifacts"]["run_dir"])
+    fix_failed_dir = fix_run_dir / "rounds" / "round_03"
+    fix_recovered_dir = fix_run_dir / "rounds" / "round_04"
+    fix_review_dir = fix_run_dir / "rounds" / "round_05"
+    assert json.loads((fix_failed_dir / "meta.json").read_text(encoding="utf-8"))["status"] == "error"
+    assert (fix_failed_dir / "stdout.jsonl").read_text(encoding="utf-8") == fix_stdout
+    assert "Continue from where you left off" not in (fix_failed_dir / "prompt.md").read_text(encoding="utf-8")
+    assert "Continue from where you left off" in (fix_recovered_dir / "prompt.md").read_text(encoding="utf-8")
+    assert (fix_recovered_dir / "response.md").is_file()
+    assert json.loads((fix_recovered_dir / "summary.json").read_text(encoding="utf-8"))["round_index"] == 4
+    assert fix_job["last_review"]["round_index"] == 5
+    assert Path(fix_report["artifacts"]["executor_log"]).resolve() == (fix_recovered_dir / "response.md").resolve()
+    assert Path(fix_report["artifacts"]["reviewer_log"]).resolve() == (fix_review_dir / "response.md").resolve()
+    fix_retry_events = [e for e in fix_events if e["event"] == "transient_resume_retry"]
+    assert len(fix_retry_events) == 1
+    assert fix_retry_events[0]["failed_round_index"] == 3
+    assert fix_retry_events[0]["round_index"] == 4
+    assert [e["round_index"] for e in fix_events if e["event"] == "gate_checked"] == [1, 2, 4, 5]
+    assert [e["round_index"] for e in fix_events if e["event"] == "review_completed"] == [2, 5]
 
 
 def test_non_network_stop_does_not_warm_resume(tmp_path: Path):
@@ -4975,5 +5420,3 @@ def test_unhandled_error_after_reply_restore_clears_stale_patch(tmp_path: Path):
     assert job["touched_files"] == []
     assert job["patch_path"] is None
     assert not patch_file.exists()
-
-

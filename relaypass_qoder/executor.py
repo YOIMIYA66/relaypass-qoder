@@ -111,7 +111,7 @@ def run_stage1_executor(ctx: RunContext) -> dict[str, Any] | None:
             resuming=bool(resume_sid),
         )
         try:
-            res = run_round_resilient(
+            outcome = run_round_resilient(
                 ctx,
                 label=f"Stage 1 {cand_model}",
                 stage="executor",
@@ -128,16 +128,17 @@ def run_stage1_executor(ctx: RunContext) -> dict[str, Any] | None:
                 max_output_tokens=ctx.calls.max_output_tokens,
                 max_model_request_retries=ctx.calls.max_model_request_retries,
             )
+            res, rdir, active_prompt = outcome.result, outcome.round_dir, outcome.prompt
             verify_round_effort(
                 ctx,
                 result=res,
                 requested_effort=cand_eff,
                 round_dir=rdir,
-                round_index=ctx.round_seq,
-                prompt=prompt,
-                resume_session_id=resume_sid,
+                round_index=outcome.round_index,
+                prompt=active_prompt,
+                resume_session_id=res.native_session_id or resume_sid,
             )
-            saved_response_path = _save_round_files(rdir, prompt, res)
+            saved_response_path = _save_round_files(rdir, active_prompt, res)
             ctx.executor_log = saved_response_path
             after_round = capture_snapshot(ctx.exec_cwd, audit_logs=ctx.audit_list, deny_globs=ctx.deny_list)
             peer_after = ctx.store.peer_worker_allow_globs(ctx.rid, cwd=ctx.exec_cwd)
@@ -161,7 +162,7 @@ def run_stage1_executor(ctx: RunContext) -> dict[str, Any] | None:
             record_job_round(
                 ctx,
                 rdir,
-                round_index=ctx.round_seq,
+                round_index=outcome.round_index,
                 kind="reply" if ctx.reply_mode else "start",
                 result=res,
                 parsed_dict=parsed.to_dict(),
@@ -171,7 +172,7 @@ def run_stage1_executor(ctx: RunContext) -> dict[str, Any] | None:
             )
             ctx.emit_phase(
                 "gate_checked",
-                round_index=ctx.round_seq,
+                round_index=outcome.round_index,
                 role=ctx.slot_role,
                 passed=bool(gate.passed),
                 touched_count=len(gate.touched_files),
@@ -329,7 +330,7 @@ def run_fix_round(
         resuming=True,
     )
     try:
-        res = run_round_resilient(
+        outcome = run_round_resilient(
             ctx,
             label=f"Fix round {ctx.fix_rounds} {ctx.actual_executor}",
             stage="fix",
@@ -364,16 +365,17 @@ def run_fix_round(
             inferred_verdict=ctx.active_inferred_verdict,
             error_info=exc.to_dict(),
         )
+    res, rdir, active_fix_prompt = outcome.result, outcome.round_dir, outcome.prompt
     verify_round_effort(
         ctx,
         result=res,
         requested_effort=ctx.actual_executor_effort,
         round_dir=rdir,
-        round_index=ctx.round_seq,
-        prompt=fix_prompt,
+        round_index=outcome.round_index,
+        prompt=active_fix_prompt,
         resume_session_id=ctx.actual_executor_sid,
     )
-    saved_fix_response_path = _save_round_files(rdir, fix_prompt, res)
+    saved_fix_response_path = _save_round_files(rdir, active_fix_prompt, res)
     ctx.executor_log = saved_fix_response_path
     after_fix = capture_snapshot(ctx.exec_cwd, audit_logs=ctx.audit_list, deny_globs=ctx.deny_list)
     peer_after_fix = ctx.store.peer_worker_allow_globs(ctx.rid, cwd=ctx.exec_cwd)
@@ -407,7 +409,7 @@ def run_fix_round(
     record_job_round(
         ctx,
         rdir,
-        round_index=ctx.round_seq,
+        round_index=outcome.round_index,
         kind="reply",
         result=res,
         parsed_dict=parsed_fix.to_dict(),
@@ -417,7 +419,7 @@ def run_fix_round(
     )
     ctx.emit_phase(
         "gate_checked",
-        round_index=ctx.round_seq,
+        round_index=outcome.round_index,
         role=ctx.slot_role,
         passed=bool(gate.passed),
         touched_count=len(gate.touched_files),

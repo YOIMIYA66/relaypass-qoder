@@ -278,7 +278,7 @@ def _run_trailer_clarification(
         clar_kwargs: dict[str, Any] = {}
         if ctx.calls.max_turns_supported:
             clar_kwargs["max_turns"] = ctx.profile.policy.clarification_max_turns
-        clar_res = run_round_resilient(
+        clar_outcome = run_round_resilient(
             ctx,
             label=f"Stage 2 clarification {rmodel}",
             stage="reviewer_clarify",
@@ -296,12 +296,17 @@ def _run_trailer_clarification(
             max_model_request_retries=ctx.calls.max_model_request_retries,
             **clar_kwargs,
         )
+        clar_res, clar_dir, clar_prompt = (
+            clar_outcome.result,
+            clar_outcome.round_dir,
+            clar_outcome.prompt,
+        )
         verify_round_effort(
             ctx,
             result=clar_res,
             requested_effort=reff,
             round_dir=clar_dir,
-            round_index=ctx.round_seq,
+            round_index=clar_outcome.round_index,
             prompt=clar_prompt,
             resume_session_id=res.native_session_id,
         )
@@ -438,7 +443,7 @@ def _invoke_reviewer(
             effort=reff, resuming=bool(resume_sid),
         )
         try:
-            res = run_round_resilient(
+            outcome = run_round_resilient(
                 ctx,
                 label=f"Stage 2 cold retry {rmodel}" if cold_retry else f"Stage 2 {rmodel}",
                 stage="reviewer",
@@ -455,7 +460,7 @@ def _invoke_reviewer(
                 max_output_tokens=ctx.calls.max_output_tokens,
                 max_model_request_retries=ctx.calls.max_model_request_retries,
             )
-            return res, rdir, rev_prompt
+            return outcome.result, outcome.round_dir, outcome.prompt
         except RelayError as exc:
             if not resume_sid or exc.code not in RECOVERABLE_FALLBACK_CODES | SESSION_RESUME_CODES:
                 raise
@@ -475,7 +480,7 @@ def _accept_review(
         round_dir=rdir,
         round_index=ctx.round_seq,
         prompt=rev_prompt,
-        resume_session_id=session.sid,
+        resume_session_id=res.native_session_id or session.sid,
     )
     saved_reviewer_path = _save_round_files(rdir, rev_prompt, res)
     ctx.reviewer_log = saved_reviewer_path
