@@ -13,26 +13,21 @@ Hard engineering invariants enforced in code:
 from __future__ import annotations
 
 import contextlib
-import inspect
 import json
 import os
-import re
 import subprocess
 import sys
-import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, TypeGuard
+from typing import Any
 
 import relaypass.policy as _relaypass_policy
 from relaypass.adapters.base import BackendAdapter
-from relaypass.adapters.qoder import QoderAdapter, parse_stream_json
+from relaypass.adapters.qoder import QoderAdapter
 from relaypass.core import (
     RelayError,
     RoundResult,
-    extract_blocking_findings,
-    extract_findings,
     parse_turn_response,
     utc_now,
 )
@@ -47,185 +42,158 @@ from relaypass.policy import (
     filter_peer_delta,
     format_verify_failure,
     git_diff_excerpt,
-    matches_any,
     remove_worktree,
     run_verify_commands,
 )
 from relaypass.policy_content import validate_content_gate_args
-from relaypass.process import file_lock
 from relaypass.runner_rereview import build_incremental_fix_diff, capture_text_files
 from relaypass.store import JobStore
 
 from . import __version__
 from .config import (
-    RouteSpec,
     default_state_dir,
     default_trial_log_path,
     load_profile,
-    package_root,
     resolve_effort_strict,
     resolve_max_concurrent,
     resolve_route,
     validate_model_allowed,
+)
+from .prompt_builder import (
+    _DIFF_MAX_CHARS,
+    _EXTERNAL_PATH_RE,
+    _EXTERNAL_PATH_TRAILING,
+    _TRUNCATION_MARKER_PREFIX,
+    _build_executor_prompt,
+    _build_fix_feedback,
+    _build_prior_review_block,
+    _build_reply_prompt,
+    _build_rereview_resume_prompt,
+    _build_reviewer_prompt,
+    _detect_external_brief_paths,
+    _fence_block,
+    _format_diff_excerpt,
+    _load_prompt_template,
+    _path_inside,
 )
 from .prune import (
     prune_jobs,
     prune_qoder_orphan_logs,
     prune_qoder_orphan_transcripts,
 )
-
-# Errors eligible for 1 fallback switch (runtime / upstream availability / truncation / timeout).
-# Policy, effort-downgrade, tool-leak, and safety-gate errors NEVER silently fall back.
-RECOVERABLE_FALLBACK_CODES = frozenset({
-    "qoder_timeout",
-    "qoder_max_turns_exceeded",
-    "qoder_nonzero_exit",
-    "qoder_result_invalid",
-    "qoder_output_truncated",
-    "qoder_model_unavailable",
-    "process_spawn_failed",
-})
-
-_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
-_VERDICT_RE = re.compile(
-    r"^\s*(?:[-*]\s*)?(?:\*\*|`)?(REVIEW_VERDICT|REVIEW_SUMMARY|RELAY_REASON)(?:\*\*|`)?\s*[:：]\s*(.+?)\s*$",
-    re.IGNORECASE,
+from .recovery import (
+    _NETWORK_DROP_MARKERS,
+    _NON_NETWORK_STOP_MARKERS,
+    RECOVERABLE_FALLBACK_CODES,
+    SESSION_RESUME_CODES,
+    _append_error_detail,
+    _ContextWindowQoderAdapter,
+    _enrich_qoder_error,
+    _is_resumable_network_error,
+    _is_zero_turn_transient_error,
+    _raise_deferred_effort_error,
+    _resolve_fallback_effort,
+    _run_round_accepts,
+    _verify_effort_post_round,
 )
-_FINDINGS_HEADING_RE = re.compile(
-    r"^\s{0,3}(#{1,6})\s+(?:(?:review|blocking|advisory|new|remaining|open)\s+)?findings\b",
-    re.IGNORECASE,
+from .reporting import (
+    _REPORT_FINDINGS_CAP,
+    _blocking_findings,
+    _cap_display_findings,
+    _dedupe_preserve_order,
+    _format_verify_compact,
+    _format_verify_finding,
+    _gate_error_info,
+    _git_diff_stat,
+    _progress,
+    _save_round_files,
 )
-_ANY_HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+\S")
-_SINGLE_VERDICT_RE = re.compile(r"^(PASS|CHANGES_REQUESTED|FAIL|BLOCKED)[.,;:!?]?$", re.IGNORECASE)
-# Resume failures on a stale/mismatched native session are safe to degrade to a cold start.
-SESSION_RESUME_CODES = frozenset({"qoder_session_mismatch", "qoder_session_invalid"})
+from .reviewer import (
+    _ANY_HEADING_RE,
+    _FENCE_RE,
+    _FINDINGS_HEADING_RE,
+    _SINGLE_VERDICT_RE,
+    _VERDICT_RE,
+    _parse_qoder_review,
+)
+from .telemetry import (
+    _append_trial_metric,
+    _build_credits_summary,
+    _error_credits,
+    _error_permission_denials,
+    _extract_partial_stream_telemetry,
+    _incremental_credits,
+    _is_number,
+    _permission_denial_count,
+    _read_transcript_context_window,
+    _result_permission_denials,
+    _unaccounted_timeout_rounds,
+    load_trial_stats,
+)
 
-
-def _is_zero_turn_transient_error(exc: RelayError) -> bool:
-    """Detect zero-turn, zero-credit upstream glitches (e.g. HTTP 502 on models.list) safe to retry once."""
-    if exc.code != "qoder_nonzero_exit":
-        return False
-    parsed = (exc.details or {}).get("parsed")
-    if not isinstance(parsed, dict):
-        return False
-    return (
-        parsed.get("init_count") == 0
-        and parsed.get("num_turns") == 0
-        and (parsed.get("credits") in (0, 0.0, None))
-        and parsed.get("subtype") == "error_during_execution"
-    )
-
-
-def _is_number(val: Any) -> TypeGuard[int | float]:
-    return isinstance(val, (int, float)) and not isinstance(val, bool)
-
-
-def _permission_denial_count(value: Any) -> int:
-    if isinstance(value, bool):
-        return 0
-    if isinstance(value, int):
-        return max(0, value)
-    if isinstance(value, (list, tuple)):
-        return len(value)
-    return 0
-
-
-def _result_permission_denials(result: RoundResult) -> int:
-    raw_meta = getattr(result, "raw_meta", None) or {}
-    return _permission_denial_count(raw_meta.get("permission_denials"))
-
-
-def _error_permission_denials(exc: RelayError) -> int:
-    details = exc.details or {}
-    if "permission_denials_count" in details:
-        return _permission_denial_count(details.get("permission_denials_count"))
-    if "permission_denials" in details:
-        return _permission_denial_count(details.get("permission_denials"))
-    parsed = details.get("parsed")
-    if isinstance(parsed, dict):
-        return _permission_denial_count(parsed.get("permission_denials"))
-    return 0
-
-
-def _unaccounted_timeout_rounds(attempts: list[dict[str, Any]]) -> int:
-    return sum(
-        1
-        for a in attempts
-        if isinstance(a, dict)
-        and a.get("error_code") in ("qoder_timeout", "qoder_max_turns_exceeded")
-        and a.get("delta_credits") is None
-    )
-
-
-def _run_round_accepts(adapter: BackendAdapter, parameter: str) -> bool:
-    try:
-        params = inspect.signature(adapter.run_round).parameters
-    except (TypeError, ValueError):
-        return False
-    if parameter in params:
-        return True
-    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-
-
-def _read_transcript_context_window(path: Path) -> tuple[bool, int | None]:
-    """Read last runtime-config contextWindow recorded in Qoder's session transcript."""
-    found = False
-    value: int | None = None
-    try:
-        for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            if not ln.strip():
-                continue
-            try:
-                ev = json.loads(ln)
-            except ValueError:
-                continue
-            if isinstance(ev, dict) and ev.get("type") == "runtime-config" and "contextWindow" in ev:
-                found = True
-                raw = ev.get("contextWindow")
-                value = raw if (isinstance(raw, int) and not isinstance(raw, bool)) else None
-    except OSError:
-        return False, None
-    return found, value
-
-
-class _ContextWindowQoderAdapter(QoderAdapter):
-    """Forward-compatible QoderAdapter subclass injecting --context-window until upstream relaypass exposes it."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._local = threading.local()
-
-    def build_argv(self, **kwargs: Any) -> list[str]:
-        argv = super().build_argv(**kwargs)
-        cw = getattr(self._local, "context_window", None)
-        if cw is not None and "--context-window" not in argv:
-            argv = [*argv, "--context-window", str(cw)]
-        return argv
-
-    def run_round(self, *args: Any, context_window: int | None = None, **kwargs: Any) -> RoundResult:
-        if context_window is not None and (
-            isinstance(context_window, bool) or not isinstance(context_window, int) or context_window < 1
-        ):
-            raise RelayError("invalid_args", f"context_window must be an integer >= 1 (got {context_window!r})")
-        prev = getattr(self._local, "context_window", None)
-        self._local.context_window = context_window
-        try:
-            res = super().run_round(*args, **kwargs)
-        finally:
-            self._local.context_window = prev
-        if context_window is not None:
-            res.raw_meta["requested_context_window"] = context_window
-            if res.transcript_path:
-                found, actual_cw = _read_transcript_context_window(Path(res.transcript_path))
-                if found:
-                    res.raw_meta["verified_context_window"] = actual_cw
-                    if actual_cw != context_window:
-                        res.warnings.append(
-                            f"Requested context_window={context_window}, but Qoder transcript recorded "
-                            f"contextWindow={actual_cw!r}"
-                        )
-        return res
-
+__all__ = [
+    "RECOVERABLE_FALLBACK_CODES",
+    "SESSION_RESUME_CODES",
+    "_ANY_HEADING_RE",
+    "_DIFF_MAX_CHARS",
+    "_EXTERNAL_PATH_RE",
+    "_EXTERNAL_PATH_TRAILING",
+    "_FENCE_RE",
+    "_FINDINGS_HEADING_RE",
+    "_NETWORK_DROP_MARKERS",
+    "_NON_NETWORK_STOP_MARKERS",
+    "_REPORT_FINDINGS_CAP",
+    "_SINGLE_VERDICT_RE",
+    "_TRUNCATION_MARKER_PREFIX",
+    "_VERDICT_RE",
+    "QoderAdapter",
+    "_ContextWindowQoderAdapter",
+    "_append_error_detail",
+    "_append_trial_metric",
+    "_blocking_findings",
+    "_build_credits_summary",
+    "_build_executor_prompt",
+    "_build_fix_feedback",
+    "_build_prior_review_block",
+    "_build_reply_prompt",
+    "_build_rereview_resume_prompt",
+    "_build_reviewer_prompt",
+    "_cap_display_findings",
+    "_dedupe_preserve_order",
+    "_detect_external_brief_paths",
+    "_enrich_qoder_error",
+    "_error_credits",
+    "_error_permission_denials",
+    "_extract_partial_stream_telemetry",
+    "_fence_block",
+    "_format_diff_excerpt",
+    "_format_verify_compact",
+    "_format_verify_finding",
+    "_gate_error_info",
+    "_git_diff_stat",
+    "_incremental_credits",
+    "_is_number",
+    "_is_resumable_network_error",
+    "_is_zero_turn_transient_error",
+    "_load_prompt_template",
+    "_parse_qoder_review",
+    "_path_inside",
+    "_permission_denial_count",
+    "_progress",
+    "_raise_deferred_effort_error",
+    "_read_transcript_context_window",
+    "_resolve_fallback_effort",
+    "_result_permission_denials",
+    "_run_round_accepts",
+    "_save_round_files",
+    "_unaccounted_timeout_rounds",
+    "_verify_effort_post_round",
+    "load_trial_stats",
+    "prune_jobs",
+    "reply_task",
+    "run_task",
+    "run_verify_commands",
+]
 
 _REAL_QODER_ADAPTER = QoderAdapter
 
@@ -239,58 +207,6 @@ def _build_default_adapter() -> BackendAdapter:
 
 # Optional forward-compatible resolver; relaypass 1.7.1 has no such helper.
 _upstream_worktree_decision: Any = getattr(_relaypass_policy, "resolve_worktree_decision", None)
-
-_DIFF_MAX_CHARS = 32000
-_EXTERNAL_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s\"'<>|,;)]*"  # Windows drive-absolute path
-    r"|(?<![\w:/])/(?:tmp|Users|home|var|etc|opt)/[^\s\"'<>|,;)]*"  # POSIX well-known roots
-)
-_EXTERNAL_PATH_TRAILING = ".,;:)]}\"'"
-_TRUNCATION_MARKER_PREFIX = "\n... [diff truncated: showing "
-
-
-def _format_diff_excerpt(diff_text: str, *, max_chars: int = _DIFF_MAX_CHARS) -> str:
-    """Cap a diff excerpt and append an explicit, countable truncation marker."""
-    if _TRUNCATION_MARKER_PREFIX in diff_text or len(diff_text) <= max_chars:
-        return diff_text
-    return (
-        diff_text[:max_chars]
-        + f"{_TRUNCATION_MARKER_PREFIX}{max_chars:,} / {len(diff_text):,} chars — "
-        "inspect remaining touched files directly via Read]"
-    )
-
-
-def _path_inside(path: Path, root: Path) -> bool:
-    try:
-        resolved = path.expanduser().resolve()
-        root_resolved = root.resolve()
-    except (OSError, RuntimeError):
-        return False
-    return resolved == root_resolved or root_resolved in resolved.parents
-
-
-def _detect_external_brief_paths(brief: str, cwd: Path) -> list[str]:
-    """Find absolute paths referenced by a brief that live outside the workspace.
-
-    URLs and paths resolving inside ``cwd`` are ignored; results are deduplicated and capped.
-    """
-    found: list[str] = []
-    seen: set[str] = set()
-    text = brief or ""
-    for match in _EXTERNAL_PATH_RE.finditer(text):
-        raw = match.group(0).rstrip(_EXTERNAL_PATH_TRAILING)
-        if not raw or raw in seen:
-            continue
-        window = text[max(0, match.start() - 8) : match.start() + len(raw)]
-        if "://" in window or raw.startswith("//"):
-            continue
-        if _path_inside(Path(raw), cwd):
-            continue
-        seen.add(raw)
-        found.append(raw)
-        if len(found) >= 10:
-            break
-    return found
 
 
 def _git_stdout(cwd: Path, *args: str) -> str | None:
@@ -404,900 +320,8 @@ def _resolve_should_isolate(
     return False, "task_branch"
 
 
-_NETWORK_DROP_MARKERS = (
-    "connect eacces",
-    "econnreset",
-    "etimedout",
-    "econnrefused",
-    "eai_again",
-    "enotfound",
-    "socket hang up",
-    "network error",
-    "fetch failed",
-    "tls handshake",
-    "tls error",
-    "ssl error",
-    "http 502",
-    "http 503",
-    "http 504",
-    "status 502",
-    "status 503",
-    "status 504",
-    "502 bad gateway",
-    "503 service unavailable",
-    "504 gateway timeout",
-    "epipe",
-    "enetunreach",
-    "ehostunreach",
-)
-_NON_NETWORK_STOP_MARKERS = (
-    "repeated tool execution",
-    "max_tokens",
-    "effort_downgraded",
-    "qoder_tool_leak",
-)
-
-
-def _is_resumable_network_error(exc: RelayError) -> str | None:
-    """Return the native session id when a mid-run transient network drop is safe to warm-resume once."""
-    if exc.code not in ("qoder_nonzero_exit", "qoder_result_invalid"):
-        return None
-    details = exc.details or {}
-    if details.get("resumable") is not True:
-        return None
-    session_id = details.get("native_session_id")
-    if not isinstance(session_id, str) or not session_id.strip():
-        return None
-    parsed = details.get("parsed")
-    parsed_errors: list[str] = []
-    if isinstance(parsed, dict):
-        raw_errors = parsed.get("errors")
-        if isinstance(raw_errors, list):
-            parsed_errors = [str(x) for x in raw_errors]
-    text = f"{exc.message} {' '.join(parsed_errors)}".lower()
-    if any(marker in text for marker in _NON_NETWORK_STOP_MARKERS):
-        return None
-    if any(marker in text for marker in _NETWORK_DROP_MARKERS):
-        return session_id
-    return None
-
-
-def _extract_partial_stream_telemetry(exc: RelayError, round_dir: Path) -> dict[str, Any]:
-    """Recover partial round telemetry from error details or the round's stdout.jsonl transcript."""
-    details = exc.details or {}
-    assistant_turns = details.get("assistant_turns")
-    tool_calls = details.get("tool_calls")
-    last_tool = details.get("last_tool")
-    stdout_bytes = details.get("stdout_bytes")
-    telemetry: dict[str, Any] = {
-        "assistant_turns": assistant_turns if isinstance(assistant_turns, int) and not isinstance(assistant_turns, bool) else None,
-        "tool_calls": tool_calls if isinstance(tool_calls, int) and not isinstance(tool_calls, bool) else None,
-        "last_tool": last_tool if isinstance(last_tool, str) and last_tool else None,
-        "stdout_bytes": stdout_bytes if isinstance(stdout_bytes, int) and not isinstance(stdout_bytes, bool) else None,
-        "permission_denials_count": _error_permission_denials(exc),
-    }
-    stdout_log = round_dir / "stdout.jsonl"
-    if not stdout_log.is_file():
-        if telemetry["stdout_bytes"] is None:
-            telemetry["stdout_bytes"] = 0
-        return telemetry
-
-    try:
-        raw_text = stdout_log.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        if telemetry["stdout_bytes"] is None:
-            telemetry["stdout_bytes"] = 0
-        return telemetry
-
-    if telemetry["stdout_bytes"] is None:
-        telemetry["stdout_bytes"] = len(raw_text.encode("utf-8"))
-
-    parsed_events = parse_stream_json(raw_text)
-    parsed_assistant_turns = int(parsed_events.get("assistant_turns") or 0)
-    parsed_tool_calls = int(parsed_events.get("tool_calls") or 0)
-    parsed_last_tool = parsed_events.get("last_tool")
-    if not isinstance(parsed_last_tool, str) or not parsed_last_tool:
-        parsed_last_tool = None
-
-    parsed_denials = 0
-    standalone_tool_calls = 0
-    chronological_last_tool: str | None = None
-    saw_structured_event = False
-    for line in raw_text.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        with contextlib.suppress(ValueError):
-            event = json.loads(stripped)
-            if not isinstance(event, dict):
-                continue
-            saw_structured_event = True
-            event_type = str(event.get("type") or "")
-            if event_type == "assistant":
-                msg = event.get("message")
-                content = msg.get("content") if isinstance(msg, dict) else None
-                if isinstance(content, list):
-                    for blk in content:
-                        if isinstance(blk, dict) and blk.get("type") == "tool_use":
-                            blk_name = blk.get("name")
-                            if isinstance(blk_name, str) and blk_name:
-                                chronological_last_tool = blk_name
-            # `parse_stream_json` only counts nested `message.content` tool_use blocks;
-            # count standalone top-level tool events here without double-counting.
-            if event_type in ("tool_use", "tool_call"):
-                standalone_tool_calls += 1
-                tool_name = event.get("tool_name") or event.get("name")
-                if isinstance(tool_name, str) and tool_name:
-                    chronological_last_tool = tool_name
-            parsed_denials += _permission_denial_count(event.get("permission_denials"))
-            if "permission_denials_count" in event:
-                parsed_denials += _permission_denial_count(event.get("permission_denials_count"))
-
-    if saw_structured_event:
-        if telemetry["assistant_turns"] is None:
-            telemetry["assistant_turns"] = parsed_assistant_turns
-        if telemetry["tool_calls"] is None:
-            telemetry["tool_calls"] = parsed_tool_calls + standalone_tool_calls
-        if telemetry["last_tool"] is None:
-            telemetry["last_tool"] = chronological_last_tool or parsed_last_tool
-        if not telemetry["permission_denials_count"]:
-            telemetry["permission_denials_count"] = parsed_denials
-    return telemetry
-
-
-def _incremental_credits(
-    session_id: str | None,
-    reported: float | None,
-    seen: dict[str, float],
-) -> float | None:
-    if not _is_number(reported):
-        return None
-    value = float(reported)
-    if session_id and session_id in seen:
-        previous = seen[session_id]
-        seen[session_id] = value
-        return round(value - previous, 6) if value >= previous else round(value, 6)
-    if session_id:
-        seen[session_id] = value
-    return round(value, 6)
-
-
-def _fence_block(text: str, lang: str = "") -> str:
-    longest = max((len(m) for m in re.findall(r"`+", text)), default=0)
-    fence = "`" * max(3, longest + 1)
-    return f"{fence}{lang}\n{text}\n{fence}"
-
-
-def _error_credits(exc: RelayError) -> float | None:
-    parsed = (exc.details or {}).get("parsed")
-    if isinstance(parsed, dict) and _is_number(parsed.get("credits")):
-        return float(parsed["credits"])
-    return None
-
-
-def _append_error_detail(message: str, detail: str) -> str:
-    base = message.rstrip()
-    if detail in base:
-        return base
-    return f"{base} {detail}" if base.endswith(":") else f"{base}: {detail}"
-
-
-def _resolve_fallback_effort(
-    profile: Any,
-    model: str | None,
-    *,
-    requested: str | None,
-    hard: bool,
-) -> tuple[str | None, bool]:
-    """Resolve fallback effort; defer unsupported explicit strings until fallback actually triggers."""
-    if not model:
-        return None, False
-    if hard or requested is None:
-        return resolve_effort_strict(profile, model, requested=requested, hard=hard), False
-    try:
-        return resolve_effort_strict(profile, model, requested=requested, hard=False), False
-    except RelayError as exc:
-        if exc.code == "unsupported_effort":
-            return None, True
-        raise
-
-
-def _raise_deferred_effort_error(profile: Any, model: str, *, requested: str | None, flag: str) -> None:
-    spec = profile.models[model]
-    raise RelayError(
-        "unsupported_effort",
-        f"Fallback model {model!r} does not support explicit reasoning effort {requested!r} on local qodercli "
-        f"(supported: {', '.join(spec.supported_efforts)}). Pass {flag} to use each model's verified top tier "
-        "without silent downgrade.",
-        details={"model": model, "requested_effort": requested, "supported_efforts": list(spec.supported_efforts)},
-    )
-
-
-def _enrich_qoder_error(exc: RelayError, round_dir: Path) -> RelayError:
-    """Surface qodercli JSON `errors` array from parsed details (relaypass >= 0.4.1) or stdout.jsonl."""
-    if exc.code not in ("qoder_nonzero_exit", "qoder_result_invalid"):
-        return exc
-    parsed = (exc.details or {}).get("parsed")
-    if isinstance(parsed, dict):
-        p_errs = parsed.get("errors")
-        if isinstance(p_errs, list) and p_errs:
-            detail = "; ".join(str(x) for x in p_errs[:3])
-            return RelayError(exc.code, _append_error_detail(exc.message, detail), details=exc.details)
-    stdout_log = round_dir / "stdout.jsonl"
-    if not stdout_log.is_file():
-        return exc
-    with contextlib.suppress(OSError):
-        for ln in reversed(stdout_log.read_text(encoding="utf-8", errors="replace").splitlines()):
-            with contextlib.suppress(ValueError):
-                s = ln.strip()
-                if not s:
-                    continue
-                ev = json.loads(s)
-                if not isinstance(ev, dict):
-                    continue
-                errs = ev.get("errors")
-                if isinstance(errs, list) and errs:
-                    detail = "; ".join(str(x) for x in errs[:3])
-                    return RelayError(exc.code, _append_error_detail(exc.message, detail), details=exc.details)
-    return exc
-
-
-def _progress(quiet: bool, msg: str) -> None:
-    if not quiet:
-        sys.stderr.write(f"[relaypass-qoder] {msg}\n")
-        sys.stderr.flush()
-
-
-def _load_prompt_template(name: str) -> str:
-    p = package_root() / "prompts" / name
-    return p.read_text(encoding="utf-8")
-
-
-_blocking_findings = extract_blocking_findings
-_REPORT_FINDINGS_CAP = 20
-
-
-def _dedupe_preserve_order(items: list[str]) -> list[str]:
-    seen: set[str] = set()
-    out: list[str] = []
-    for item in items:
-        if item not in seen:
-            seen.add(item)
-            out.append(item)
-    return out
-
-
-def _cap_display_findings(findings: list[str], *, limit: int = _REPORT_FINDINGS_CAP) -> list[str]:
-    """Keep all blocking P0-P2 findings first, filling any remaining display slots with advisories."""
-    unique = _dedupe_preserve_order(list(findings))
-    if len(unique) <= limit:
-        return unique
-    blocking = _blocking_findings(unique)
-    if not blocking:
-        return unique[:limit]
-    blocking_set = set(blocking)
-    advisories = [item for item in unique if item not in blocking_set]
-    remaining = max(0, limit - len(blocking))
-    return blocking + advisories[:remaining]
-
-
-def _parse_qoder_review(text: str) -> dict[str, Any]:
-    """Parse Stage 2 review verdict (PASS / CHANGES_REQUESTED / BLOCKED) ignoring fenced code blocks.
-
-    When an explicit Findings heading (`## Findings`, `### Review Findings`, etc.) appears outside code
-    fences, findings are extracted only from that section so verified-checklist bullets earlier in the
-    summary never trigger false-positive contradictory-PASS overrides. Fails closed to
-    CHANGES_REQUESTED when no explicit verdict trailer is emitted.
-    """
-    found: dict[str, str] = {}
-    visible_lines: list[str] = []
-    scoped_lines: list[str] = []
-    has_findings_section = False
-    section_level: int | None = None
-    fence_char = ""
-    fence_len = 0
-    for line in (text or "").splitlines():
-        fm = _FENCE_RE.match(line)
-        if fm:
-            run = fm.group(1)
-            if not fence_char:
-                fence_char, fence_len = run[0], len(run)
-                continue
-            if run[0] == fence_char and len(run) >= fence_len and not line.strip().strip(run[0]):
-                fence_char, fence_len = "", 0
-                continue
-        if fence_char:
-            continue
-        visible_lines.append(line)
-        m = _VERDICT_RE.match(line)
-        if m:
-            found[m.group(1).upper()] = m.group(2).strip().strip("`")
-        hm = _ANY_HEADING_RE.match(line)
-        if section_level is not None and hm and len(hm.group(1)) <= section_level:
-            section_level = None
-        if section_level is None:
-            fh = _FINDINGS_HEADING_RE.match(line)
-            if fh:
-                has_findings_section = True
-                section_level = len(fh.group(1))
-                continue
-        if section_level is not None and not hm:
-            scoped_lines.append(line)
-
-    findings = extract_findings("\n".join(scoped_lines if has_findings_section else visible_lines))
-
-    summary = found.get("REVIEW_SUMMARY") or ""
-    reason = found.get("RELAY_REASON") or ""
-    raw_v = (found.get("REVIEW_VERDICT") or "").strip().strip("*`\"' ")
-    m_tok = _SINGLE_VERDICT_RE.match(raw_v)
-    tok = m_tok.group(1).upper() if m_tok else ""
-
-    if tok == "PASS":
-        verdict, inferred = "PASS", False
-    elif tok in ("CHANGES_REQUESTED", "FAIL"):
-        verdict, inferred = "CHANGES_REQUESTED", False
-    elif tok == "BLOCKED":
-        verdict, inferred = "BLOCKED", False
-    else:
-        verdict, inferred = "CHANGES_REQUESTED", True
-        if raw_v:
-            summary = summary or f"Reviewer emitted ambiguous/template REVIEW_VERDICT={raw_v!r} (fail-closed)."
-        else:
-            summary = summary or "Reviewer omitted an explicit REVIEW_VERDICT trailer (fail-closed)."
-
-    blocking_findings = _blocking_findings(findings)
-    contradictory_pass = tok == "PASS" and bool(blocking_findings)
-    if contradictory_pass:
-        verdict, inferred = "CHANGES_REQUESTED", True
-        annotation = "Contradictory PASS with P0/P1/P2 findings; failed closed to CHANGES_REQUESTED."
-        summary = f"{summary} {annotation}".strip() if summary else annotation
-
-    return {
-        "verdict": verdict,
-        "inferred": inferred,
-        "contradictory_pass": contradictory_pass,
-        "summary": summary,
-        "reason": reason,
-        "findings": findings,
-        "blocking_findings": blocking_findings,
-    }
-
-
-def _verify_effort_post_round(result: RoundResult, requested_effort: str) -> None:
-    """Fail loudly if native Qoder transcript recorded a downgraded or null reasoning effort."""
-    if result.verified_effort is None:
-        raise RelayError(
-            "effort_unverified",
-            f"Model {result.model!r} did not record verifiable reasoning effort {requested_effort!r} "
-            "in its native transcript; aborting.",
-            details={
-                "model": result.model,
-                "requested_effort": requested_effort,
-                "verified_effort": None,
-            },
-        )
-    if result.verified_effort != requested_effort:
-        raise RelayError(
-            "effort_downgraded",
-            f"Model {result.model!r} silently changed reasoning effort from {requested_effort!r} "
-            f"to {result.verified_effort!r} in native transcript; aborting.",
-            details={
-                "model": result.model,
-                "requested_effort": requested_effort,
-                "verified_effort": result.verified_effort,
-            },
-        )
-    for w in result.warnings:
-        if "reasoningEffort=null" in w or "transcript recorded" in w:
-            raise RelayError(
-                "effort_downgraded",
-                f"Model {result.model!r} failed native reasoning-effort verification for {requested_effort!r}: {w}",
-                details={"model": result.model, "requested_effort": requested_effort, "warning": w},
-            )
-
-
-def _git_diff_stat(cwd: Path, touched_files: list[str]) -> str:
-    if not touched_files:
-        return ""
-    try:
-        r = subprocess.run(
-            ["git", "-C", str(cwd), "--literal-pathspecs", "diff", "--stat", "HEAD", "--", *touched_files],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            check=False,
-        )
-        stat_txt = (r.stdout or "").strip()
-        r_un = subprocess.run(
-            ["git", "-C", str(cwd), "--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z", "--", *touched_files],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            check=False,
-        )
-        untracked = [x for x in (r_un.stdout or "").split("\0") if x]
-        if untracked:
-            extra = "\n".join(f" {p} (new untracked file)" for p in untracked)
-            stat_txt = f"{stat_txt}\n{extra}".strip()
-        return stat_txt
-    except (OSError, subprocess.SubprocessError):
-        return ""
-
-
 _capture_text_files = capture_text_files
 _build_incremental_fix_diff = build_incremental_fix_diff
-
-
-def _build_rereview_resume_prompt(
-    prior_findings: list[str],
-    *,
-    fix_summary: str,
-    fix_diff: str,
-    verify_summary: str,
-    deny_globs: list[str] | None = None,
-) -> str:
-    checklist = "\n".join(f"- [ ] {f}" for f in prior_findings) if prior_findings else "(none)"
-    deny_line = f"\n- Forbidden paths (NEVER read/modify): {', '.join(deny_globs)}.\n" if deny_globs else "\n"
-    return (
-        "## Prior Review & Fix Context (Warm Re-Review)\n"
-        "This is a warm re-review of your own prior review in this same session. The executor has completed "
-        "one fix round in the same workspace. Verify ONLY the prior blocking findings below and scan the "
-        "incremental fix diff for NEW regressions; do not repeat a full cold audit."
-        f"{deny_line}\n"
-        "### Prior Blocking Findings Checklist (mark each resolved vs unresolved)\n"
-        f"{checklist}\n\n"
-        "### Executor Fix Summary\n"
-        f"{fix_summary or '(none)'}\n\n"
-        "### Incremental Fix Diff (changes made during this fix round only)\n"
-        f"{_fence_block(_format_diff_excerpt((fix_diff or '(no textual diff available)').strip()), 'diff')}\n\n"
-        "### Updated Local Verification Results\n"
-        f"{_fence_block((verify_summary or '(no local verification commands configured)').strip()[:4000])}\n\n"
-        "## Strict Anti-Goalpost-Shifting Rule\n"
-        "Set `REVIEW_VERDICT: CHANGES_REQUESTED` ONLY for (a) unresolved prior blocking findings or "
-        "(b) NEW P0/P1 regressions introduced by this fix. Pre-existing P2 issues missed in Round 1 MUST be "
-        "downgraded to P3 with `REVIEW_VERDICT: PASS` for Coordinator triage; do NOT re-litigate the original "
-        "diff or raise new unrelated defects.\n\n"
-        "## Required Final Trailer (must appear at the very end, outside code fences)\n"
-        "REVIEW_VERDICT: PASS | CHANGES_REQUESTED | BLOCKED\n"
-        "REVIEW_SUMMARY: <one concise sentence>\n"
-        "RELAY_REASON: <only if BLOCKED, else leave blank>\n"
-    )
-
-
-def _build_reply_prompt(
-    message: str,
-    *,
-    route: RouteSpec,
-    round_index: int,
-    allow_globs: list[str],
-    deny_globs: list[str],
-    audit_logs: list[str],
-    forbid_commit: bool,
-    verify_cmds: list[str],
-) -> str:
-    lines: list[str] = []
-    if route.permission_mode == "read_only":
-        lines.append("- STRICTLY READ-ONLY: file edit/write/shell tools are disabled at the tool layer. Do NOT modify any file.")
-        if deny_globs:
-            lines.append(f"- Forbidden paths (NEVER read/modify): {', '.join(deny_globs)}.")
-    else:
-        if allow_globs:
-            lines.append(f"- Allowed file modifications (globs): {', '.join(allow_globs)}. Do NOT touch files outside this allowlist.")
-        if deny_globs:
-            lines.append(f"- Forbidden paths (NEVER read/modify): {', '.join(deny_globs)}.")
-        if audit_logs:
-            lines.append(f"- Protected audit logs (must remain unchanged): {', '.join(audit_logs)}.")
-        if forbid_commit:
-            lines.append("- Do NOT run `git commit`, `git push`, `git reset`, or `git checkout` — only the Coordinator commits.")
-    verify_section = ""
-    if route.permission_mode == "edit" and verify_cmds:
-        cmds = "\n".join(f"- `{c}`" for c in verify_cmds)
-        verify_section = f"## Local Verification Commands (Run Before Finishing)\n{cmds}\n\n"
-    guardrail_block = f"\n{route.guardrail}\n" if route.guardrail else ""
-    scope_block = "\n".join(lines) if lines else "- (no additional scope restrictions)"
-    return (
-        f"[relaypass-qoder · Reply · route={route.name} · mode={route.permission_mode} · round={round_index}]\n\n"
-        "Continue the existing session and act on the Coordinator reply below. Follow the original task brief "
-        "and the restated scope rules strictly.\n"
-        f"{scope_block}\n"
-        f"{guardrail_block}\n"
-        "## Coordinator Reply\n"
-        f"{message.strip()}\n\n"
-        f"{verify_section}"
-        "## Required Final Trailer (must appear at the very end, outside code fences)\n"
-        "RELAY_STATUS: DONE | NEED_INPUT | BLOCKED\n"
-        "RELAY_SUMMARY: <one concise sentence summarizing verified changes or findings>\n"
-        "RELAY_QUESTION: <only if NEED_INPUT, else leave blank>\n"
-        "RELAY_REASON: <only if BLOCKED, else leave blank>\n"
-    )
-
-
-def _gate_error_info(
-    violations: list[str],
-    touched_files: list[str],
-    *,
-    allow_globs: list[str],
-    deny_globs: list[str],
-    role: str,
-) -> dict[str, Any]:
-    info: dict[str, Any] = {"code": "gate_failed", "message": "; ".join(violations)}
-    if allow_globs and role != "readonly":
-        in_scope: list[str] = []
-        out_of_scope: list[str] = []
-        for rel in touched_files:
-            if matches_any(rel, allow_globs) and not matches_any(rel, deny_globs):
-                in_scope.append(rel)
-            else:
-                out_of_scope.append(rel)
-        info["gate_details"] = {"in_scope_files": in_scope, "out_of_scope_files": out_of_scope}
-    return info
-
-
-def _build_executor_prompt(
-    brief: str,
-    *,
-    route: RouteSpec,
-    round_index: int,
-    allow_globs: list[str],
-    deny_globs: list[str],
-    audit_logs: list[str],
-    forbid_commit: bool,
-    verify_cmds: list[str] | None = None,
-) -> str:
-    tpl = _load_prompt_template("executor.md")
-    lines: list[str] = []
-    if route.permission_mode == "read_only":
-        lines.append("- STRICTLY READ-ONLY: file edit/write/shell tools are disabled at the tool layer. Do NOT modify any file.")
-        if deny_globs:
-            lines.append(f"- Forbidden paths (NEVER read/modify): {', '.join(deny_globs)}.")
-    else:
-        if allow_globs:
-            lines.append(f"- Allowed file modifications (globs): {', '.join(allow_globs)}. Do NOT touch files outside this allowlist.")
-        if deny_globs:
-            lines.append(f"- Forbidden paths (NEVER read/modify): {', '.join(deny_globs)}.")
-        if audit_logs:
-            lines.append(f"- Protected audit logs (must remain unchanged): {', '.join(audit_logs)}.")
-        if forbid_commit:
-            lines.append("- Do NOT run `git commit`, `git push`, `git reset`, or `git checkout` — only the Coordinator commits.")
-    guardrail_block = f"\n{route.guardrail}\n" if route.guardrail else ""
-    verify_section = ""
-    if route.permission_mode == "edit" and verify_cmds:
-        cmds = "\n".join(f"- `{c}`" for c in verify_cmds)
-        verify_section = f"## Local Verification Commands (Run Before Finishing)\n{cmds}\n\n"
-    return tpl.format(
-        route=route.name,
-        permission_mode=route.permission_mode,
-        round_index=round_index,
-        scope_rules="\n".join(lines),
-        guardrail=guardrail_block,
-        brief=brief.strip(),
-        verify_section=verify_section,
-    )
-
-
-def _build_reviewer_prompt(
-    brief: str,
-    *,
-    route: RouteSpec,
-    round_index: int,
-    executor_report: str,
-    touched_files: list[str],
-    diff_excerpt: str,
-    verify_summary: str,
-    deny_globs: list[str] | None = None,
-    prior_review_block: str = "",
-) -> str:
-    tpl = _load_prompt_template("reviewer.md")
-    files_txt = "\n".join(f"- `{p}`" for p in touched_files) if touched_files else "(no workspace files modified — read-only audit)"
-    guardrail_parts: list[str] = []
-    if deny_globs:
-        guardrail_parts.append(f"- Forbidden paths (NEVER read/modify): {', '.join(deny_globs)}.")
-    if route.guardrail:
-        guardrail_parts.append(route.guardrail)
-    guardrail_block = ("\n" + "\n".join(guardrail_parts) + "\n") if guardrail_parts else ""
-    return tpl.format(
-        route=route.name,
-        round_index=round_index,
-        guardrail=guardrail_block,
-        brief=brief.strip(),
-        executor_report=_fence_block((executor_report or "").strip()[:8000]),
-        files_txt=files_txt,
-        diff_block=_fence_block(_format_diff_excerpt((diff_excerpt or "(no diff)").strip()), "diff"),
-        verify_summary=_fence_block((verify_summary or "(no local verification commands configured)").strip()[:4000]),
-        prior_review_block=prior_review_block,
-    )
-
-
-def _build_prior_review_block(findings: list[str], review_summary: str, fix_summary: str) -> str:
-    blocking = _blocking_findings(findings)
-    findings_txt = "\n".join(blocking) if blocking else "(no prior blocking findings)"
-    return (
-        "## Prior Review & Fix Context (Re-review)\n"
-        "Verify every prior blocking finding as resolved or unresolved before reviewing for new defects.\n\n"
-        "### Prior Round Findings\n"
-        f"{findings_txt}\n\n"
-        "### Prior Review Summary\n"
-        f"{review_summary or '(none)'}\n\n"
-        "### Executor Fix Summary\n"
-        f"{fix_summary or '(none)'}\n"
-    )
-
-
-def _build_fix_feedback(rev_result: RoundResult, rev_parsed: dict[str, Any], reviewer_model: str) -> str:
-    blocking = _blocking_findings(list(rev_parsed.get("findings") or []))
-    if blocking:
-        details = "\n".join(blocking)
-        scope_note = (
-            "Fix ONLY the blocking P0/P1/P2 defects above; do NOT spend turns refactoring or addressing "
-            "non-blocking P3 advisory suggestions.\n\n"
-        )
-    else:
-        details = (rev_result.response_text or "").strip()[:6000]
-        scope_note = ""
-    return (
-        f"Independent reviewer ({reviewer_model}) requested changes:\n\n"
-        f"Review summary:\n{rev_parsed.get('summary') or '(none)'}\n\n"
-        f"Findings:\n{details or '(see reviewer summary)'}\n\n"
-        f"{scope_note}"
-        "For each defect pattern, sweep all matching sibling sites, not only the cited line. "
-        "Remove any dead imports, variables, or helpers before finishing."
-    )
-
-
-def _append_trial_metric(log_path: Path, report: dict[str, Any]) -> None:
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    exec_info = report.get("executor") or {}
-    rev_info = report.get("reviewer") or {}
-    exec_credits = float(exec_info["credits"]) if _is_number(exec_info.get("credits")) else None
-    rev_credits = float(rev_info["credits"]) if _is_number(rev_info.get("credits")) else None
-    failed_credits = float(report["failed_credits"]) if _is_number(report.get("failed_credits")) else None
-    total_credits = (
-        round((exec_credits or 0.0) + (rev_credits or 0.0) + (failed_credits or 0.0), 6)
-        if (exec_credits is not None or rev_credits is not None or failed_credits is not None)
-        else None
-    )
-    record = {
-        "timestamp": utc_now(),
-        "version": __version__,
-        "run_id": report["run_id"],
-        "task_type": report["task_type"],
-        "permission_mode": report["permission_mode"],
-        "status": report["status"],
-        "review_status": report["review_status"],
-        "executor_model": exec_info.get("model"),
-        "executor_effort": exec_info.get("effort"),
-        "executor_duration_ms": exec_info.get("duration_ms"),
-        "executor_credits": exec_credits,
-        "reviewer_model": rev_info.get("model"),
-        "reviewer_effort": rev_info.get("effort"),
-        "reviewer_duration_ms": rev_info.get("duration_ms"),
-        "reviewer_credits": rev_credits,
-        "total_credits": total_credits,
-        "failed_credits": failed_credits,
-        "failed_duration_ms": int(report.get("failed_duration_ms") or 0),
-        "attempts": list(report.get("attempts") or []),
-        "permission_denials_count": int(report.get("permission_denials_count") or 0),
-        "unaccounted_timeout_rounds": int(report.get("unaccounted_timeout_rounds") or 0),
-        "first_pass_ok": bool(report["first_pass_ok"]),
-        "primary_pass_ok": bool(report.get("primary_pass_ok", False)),
-        "inferred_verdict": bool(report.get("inferred_verdict", False)),
-        "audit_delivered": bool(report.get("audit_delivered", False)),
-        "review_pass_first_try": bool(report.get("review_pass_first_try", False)),
-        "fix_rounds": int(report["fix_rounds"]),
-        "wall_clock_ms": int(report["wall_clock_ms"]),
-        "fallback_events": list(report.get("fallback_events") or []),
-        "error": report.get("error"),
-    }
-    lock_path = log_path.with_name(log_path.name + ".lock")
-    with file_lock(lock_path), log_path.open("a", encoding="utf-8", newline="\n") as f:
-        f.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
-
-
-def load_trial_stats(log_path: Path | None = None) -> dict[str, Any]:
-    """Summarize the 10-20 task trial telemetry log."""
-    path = log_path or default_trial_log_path()
-    records: list[dict[str, Any]] = []
-    if path.is_file():
-        for ln in path.read_text(encoding="utf-8").splitlines():
-            s = ln.strip()
-            if s:
-                with contextlib.suppress(ValueError):
-                    obj = json.loads(s)
-                    if isinstance(obj, dict):
-                        records.append(obj)
-
-    def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
-        total = len(rows)
-        first_pass = sum(1 for r in rows if r.get("first_pass_ok"))
-        primary_pass = sum(
-            1
-            for r in rows
-            if (
-                bool(r["primary_pass_ok"])
-                if "primary_pass_ok" in r
-                else (bool(r.get("first_pass_ok")) and not (r.get("fallback_events") or []))
-            )
-        )
-        strict_pass = sum(
-            1
-            for r in rows
-            if r.get("review_status") == "PASS"
-            and not int(r.get("fix_rounds") or 0)
-            and not (r.get("fallback_events") or [])
-        )
-        credit_values = [float(r["total_credits"]) for r in rows if _is_number(r.get("total_credits"))]
-        total_permission_denials = sum(
-            int(r.get("permission_denials_count") or 0) for r in rows
-        )
-        runs_with_permission_denials = sum(
-            1 for r in rows if int(r.get("permission_denials_count") or 0) > 0
-        )
-        status_counts: dict[str, int] = {}
-        timeout_count = 0
-        for r in rows:
-            status = str(r.get("status") or "unknown")
-            status_counts[status] = status_counts.get(status, 0) + 1
-            attempts = r.get("attempts") or []
-            fallbacks = r.get("fallback_events") or []
-            if any(a.get("error_code") == "qoder_timeout" for a in attempts if isinstance(a, dict)) or any(
-                "qoder_timeout" in str(ev.get("reason") or "") for ev in fallbacks if isinstance(ev, dict)
-            ):
-                timeout_count += 1
-        return {
-            "runs": total,
-            "ready_count": sum(1 for r in rows if r.get("status") == "READY_FOR_COORDINATOR"),
-            "status_counts": status_counts,
-            "first_pass_ok_count": first_pass,
-            "first_pass_rate": round(first_pass / total, 4) if total else None,
-            "primary_pass_ok_count": primary_pass,
-            "primary_pass_rate": round(primary_pass / total, 4) if total else None,
-            "strict_pass_primary_count": strict_pass,
-            "strict_pass_primary_rate": round(strict_pass / total, 4) if total else None,
-            "fix_rounds": sum(int(r.get("fix_rounds") or 0) for r in rows),
-            "fallback_events": sum(len(r.get("fallback_events") or []) for r in rows),
-            "timeout_count": timeout_count,
-            "avg_wall_clock_ms": round(sum(int(r.get("wall_clock_ms") or 0) for r in rows) / total) if total else 0,
-            "credits_coverage": len(credit_values),
-            "total_credits": round(sum(credit_values), 6) if credit_values else None,
-            "avg_credits": round(sum(credit_values) / len(credit_values), 6) if credit_values else None,
-            "total_permission_denials": total_permission_denials,
-            "runs_with_permission_denials": runs_with_permission_denials,
-        }
-
-    overall = summarize(records)
-    by_version = {
-        ver: summarize([r for r in records if str(r.get("version") or "legacy") == ver])
-        for ver in sorted({str(r.get("version") or "legacy") for r in records})
-    }
-    by_route = {
-        rt: summarize([r for r in records if str(r.get("task_type") or "unknown") == rt])
-        for rt in sorted({str(r.get("task_type") or "unknown") for r in records})
-    }
-    fallbacks_by_reason: dict[str, int] = {}
-    for r in records:
-        for ev in r.get("fallback_events") or []:
-            if isinstance(ev, dict):
-                rsn = str(ev.get("reason") or "unknown")
-                fallbacks_by_reason[rsn] = fallbacks_by_reason.get(rsn, 0) + 1
-
-    return {
-        "trial_log_path": str(path),
-        "total_runs": overall["runs"],
-        "ready_count": overall["ready_count"],
-        "status_counts": overall["status_counts"],
-        "first_pass_ok_count": overall["first_pass_ok_count"],
-        "first_pass_rate": overall["first_pass_rate"],
-        "primary_pass_ok_count": overall["primary_pass_ok_count"],
-        "primary_pass_rate": overall["primary_pass_rate"],
-        "strict_pass_primary_count": overall["strict_pass_primary_count"],
-        "strict_pass_primary_rate": overall["strict_pass_primary_rate"],
-        "total_fix_rounds": overall["fix_rounds"],
-        "total_fallback_events": overall["fallback_events"],
-        "fallbacks_by_reason": fallbacks_by_reason,
-        "double_fallback_conflicts": sum(
-            1 for r in records if r.get("review_status") == "ESCALATED_FALLBACK_CONFLICT"
-        ),
-        "timeout_count": overall["timeout_count"],
-        "credits_coverage": overall["credits_coverage"],
-        "total_credits": overall["total_credits"],
-        "avg_credits": overall["avg_credits"],
-        "total_permission_denials": overall["total_permission_denials"],
-        "runs_with_permission_denials": overall["runs_with_permission_denials"],
-        "avg_wall_clock_ms": overall["avg_wall_clock_ms"],
-        "runs_by_route": {rt: bucket["runs"] for rt, bucket in by_route.items()},
-        "runs_by_version": {ver: bucket["runs"] for ver, bucket in by_version.items()},
-        "by_route": by_route,
-        "by_version": by_version,
-    }
-
-
-def _build_credits_summary(rounds: list[dict[str, Any]]) -> dict[str, Any]:
-    total_credits = 0.0
-    has_credits = False
-    total_cost_usd = 0.0
-    has_cost = False
-    by_model: dict[str, dict[str, Any]] = {}
-    for rec in rounds:
-        key = f"{rec.get('backend')}/{rec.get('model')}"
-        bucket = by_model.setdefault(key, {"rounds": 0, "credits": 0.0, "cost_usd": 0.0, "duration_ms": 0})
-        bucket["rounds"] += 1
-        bucket["duration_ms"] += int(rec.get("duration_ms") or 0)
-        c = rec.get("credits")
-        if _is_number(c):
-            has_credits = True
-            total_credits += float(c)
-            bucket["credits"] = round(bucket["credits"] + float(c), 6)
-        u = rec.get("cost_usd")
-        if _is_number(u):
-            has_cost = True
-            total_cost_usd += float(u)
-            bucket["cost_usd"] = round(bucket["cost_usd"] + float(u), 6)
-    return {
-        "total_credits": round(total_credits, 6) if has_credits else None,
-        "total_cost_usd": round(total_cost_usd, 6) if has_cost else None,
-        "by_model": by_model,
-    }
-
-
-def _save_round_files(round_dir: Path, prompt: str, result: RoundResult) -> str:
-    round_dir.mkdir(parents=True, exist_ok=True)
-    (round_dir / "prompt.md").write_text(prompt, encoding="utf-8", newline="\n")
-    resp_path = round_dir / "response.md"
-    resp_path.write_text(result.response_text, encoding="utf-8", newline="\n")
-    meta = {
-        "backend": result.backend,
-        "model": result.model,
-        "effort": result.effort,
-        "verified_effort": result.verified_effort,
-        "role": result.role,
-        "native_session_id": result.native_session_id,
-        "duration_ms": result.duration_ms,
-        "credits": result.credits,
-        "warnings": result.warnings,
-        "transcript_path": result.transcript_path,
-    }
-    (round_dir / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
-    return str(resp_path)
-
-
-def _format_verify_finding(text: str, *, max_chars: int = 2400) -> str:
-    """Keep both command header and failure tail when verify output exceeds finding budget."""
-    if len(text) <= max_chars:
-        return text
-    marker = f"\n... [truncated {len(text) - max_chars} chars] ...\n"
-    budget = max(64, max_chars - len(marker))
-    head_len = int(budget * 0.38)
-    tail_len = budget - head_len
-    return text[:head_len].rstrip() + marker + text[-tail_len:].lstrip()
-
-
-def _format_verify_compact(vr_dict: dict[str, Any] | None) -> tuple[list[dict[str, Any]], str]:
-    if not vr_dict:
-        return [], ""
-    compact: list[dict[str, Any]] = []
-    lines: list[str] = []
-    for item in vr_dict.get("results") or []:
-        tail = [
-            ln.strip()
-            for ln in (item.get("stdout_tail") or item.get("stderr_tail") or "").splitlines()
-            if ln.strip()
-        ]
-        summary = tail[-1] if tail else ""
-        compact.append({
-            "command": item["command"],
-            "passed": bool(item["passed"]),
-            "exit_code": item["exit_code"],
-            "timed_out": bool(item["timed_out"]),
-            "duration_ms": item["duration_ms"],
-            "summary": summary[:300],
-        })
-        status = "PASS" if item["passed"] else f"FAIL(exit={item['exit_code']})"
-        lines.append(f"- `{item['command']}` -> {status}: {summary[:240]}")
-    return compact, "\n".join(lines)
 
 
 def run_task(
