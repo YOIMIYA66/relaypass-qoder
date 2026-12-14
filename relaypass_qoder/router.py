@@ -25,6 +25,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypeGuard
 
+import relaypass.policy as _relaypass_policy
 from relaypass.adapters.base import BackendAdapter
 from relaypass.adapters.qoder import QoderAdapter, parse_stream_json
 from relaypass.core import (
@@ -236,10 +237,8 @@ def _build_default_adapter() -> BackendAdapter:
     return base
 
 
-try:  # Optional forward-compatible resolver; relaypass 1.7.1 has no such helper.
-    from relaypass.policy import resolve_worktree_decision as _upstream_worktree_decision
-except ImportError:  # pragma: no cover - expected on relaypass 1.7.1
-    _upstream_worktree_decision = None
+# Optional forward-compatible resolver; relaypass 1.7.1 has no such helper.
+_upstream_worktree_decision: Any = getattr(_relaypass_policy, "resolve_worktree_decision", None)
 
 _DIFF_MAX_CHARS = 32000
 _EXTERNAL_PATH_RE = re.compile(
@@ -1745,7 +1744,9 @@ def run_task(
             "outcome": "success" if error is None else "error",
             "error_code": error.code if error else None,
             "permission_denials_count": (
-                _result_permission_denials(result) if result is not None else _error_permission_denials(error)
+                _result_permission_denials(result)
+                if result is not None
+                else (_error_permission_denials(error) if error is not None else 0)
             ),
             "attempt_index": len(attempts) + 1,
         }
