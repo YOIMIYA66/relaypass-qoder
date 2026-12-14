@@ -266,12 +266,12 @@ def run_round_resilient(
     round_index: int,
     **kwargs: Any,
 ) -> RoundResult:
-    if ctx.max_turns_supported and "max_turns" not in kwargs:
-        effective_max_turns = ctx.max_turns_for(str(kwargs.get("model") or ""))
+    if ctx.calls.max_turns_supported and "max_turns" not in kwargs:
+        effective_max_turns = ctx.calls.max_turns_for(str(kwargs.get("model") or ""))
         if effective_max_turns is not None:
             kwargs["max_turns"] = effective_max_turns
-    if ctx.context_window_supported and "context_window" not in kwargs:
-        effective_cw = ctx.context_window_for(str(kwargs.get("model") or ""))
+    if ctx.calls.context_window_supported and "context_window" not in kwargs:
+        effective_cw = ctx.calls.context_window_for(str(kwargs.get("model") or ""))
         if effective_cw is not None:
             kwargs["context_window"] = effective_cw
 
@@ -300,11 +300,11 @@ def run_round_resilient(
     started = time.perf_counter()
     try:
         result = ctx.adapter.run_round(round_dir=round_dir, **kwargs)
-        ctx.account_attempt(stage=stage, started=started, result=result, **kwargs)
+        ctx.ledger.account_attempt(stage=stage, started=started, result=result, **kwargs)
         return result
     except RelayError as exc:
         enriched = _enrich_qoder_error(exc, round_dir)
-        delta = ctx.account_attempt(
+        delta = ctx.ledger.account_attempt(
             stage=stage,
             started=started,
             error=enriched,
@@ -315,8 +315,8 @@ def run_round_resilient(
             ctx.progress(
                 f"{label}: transient network drop ({enriched.code}); warm-resuming session {resume_sid[:8]} once...",
             )
-            if ctx.transient_retry_delay > 0:
-                time.sleep(ctx.transient_retry_delay)
+            if ctx.calls.transient_retry_delay > 0:
+                time.sleep(ctx.calls.transient_retry_delay)
             ctx.emit_phase(
                 "transient_resume_retry",
                 stage=stage,
@@ -336,11 +336,11 @@ def run_round_resilient(
             retry_started = time.perf_counter()
             try:
                 result = ctx.adapter.run_round(round_dir=retry_dir, **retry_kwargs)
-                ctx.account_attempt(stage=stage, started=retry_started, result=result, **retry_kwargs)
+                ctx.ledger.account_attempt(stage=stage, started=retry_started, result=result, **retry_kwargs)
                 return result
             except RelayError as retry_exc:
                 retry_enriched = _enrich_qoder_error(retry_exc, retry_dir)
-                retry_delta = ctx.account_attempt(
+                retry_delta = ctx.ledger.account_attempt(
                     stage=stage,
                     started=retry_started,
                     error=retry_enriched,
@@ -352,16 +352,16 @@ def run_round_resilient(
             _record_failure(enriched, delta, started, round_dir)
             raise enriched from exc
         ctx.progress(f"{label}: zero-turn transient error ({exc.message}); retrying once...")
-        if ctx.transient_retry_delay > 0:
-            time.sleep(ctx.transient_retry_delay)
+        if ctx.calls.transient_retry_delay > 0:
+            time.sleep(ctx.calls.transient_retry_delay)
         started = time.perf_counter()
         try:
             result = ctx.adapter.run_round(round_dir=round_dir, **kwargs)
-            ctx.account_attempt(stage=stage, started=started, result=result, **kwargs)
+            ctx.ledger.account_attempt(stage=stage, started=started, result=result, **kwargs)
             return result
         except RelayError as exc2:
             exc2 = _enrich_qoder_error(exc2, round_dir)
-            delta2 = ctx.account_attempt(
+            delta2 = ctx.ledger.account_attempt(
                 stage=stage,
                 started=started,
                 error=exc2,

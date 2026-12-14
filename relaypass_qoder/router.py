@@ -38,6 +38,8 @@ from .config import (
     validate_model_allowed,
 )
 from .context import (
+    AttemptLedger,
+    InvocationPolicy,
     RunContext,
     _current_branch,
     _cwd_key,
@@ -387,10 +389,18 @@ def run_task(
             if prior_sid and _is_number(prior_credits):
                 session_credits[str(prior_sid)] = round(session_credits.get(str(prior_sid), 0.0) + float(prior_credits), 6)
     events_log_path = run_dir / "events.jsonl"
+    calls = InvocationPolicy(
+        profile=profile, binary=binary, transient_retry_delay=transient_retry_delay,
+        timeout_override=timeout_override, reviewer_timeout_override=reviewer_timeout_override,
+        max_output_tokens=max_output_tokens, max_model_request_retries=max_model_request_retries,
+        max_turns_override=max_turns_override, context_window_override=context_window_override,
+        max_turns_supported=max_turns_supported, context_window_supported=context_window_supported,
+    )
     ctx = RunContext(
+        calls=calls, ledger=AttemptLedger(session_credits=session_credits),
         rid=rid, t_start=t_start, reply_mode=reply_mode, brief=brief, reply_message=_reply_message,
         source_cwd=source_cwd, exec_cwd=exec_cwd, report_source_cwd=report_source_cwd,
-        report_worktree_path=report_worktree_path, worktree_info=worktree_info, profile=profile, route=route,
+        report_worktree_path=report_worktree_path, worktree_info=worktree_info, route=route,
         store=store, run_dir=run_dir, events_log_path=events_log_path, tlog=tlog, adapter=adapter,
         slot_role=slot_role, allow_list=allow_list, deny_list=deny_list, audit_list=audit_list,
         verify_list=verify_list, forbid_commit=forbid_commit, allow_non_git=allow_non_git,
@@ -399,15 +409,10 @@ def run_task(
         exec_fb_deferred=exec_fb_deferred, reply_model=reply_model, reply_resume_sid=reply_resume_sid,
         reviewer_effort=reviewer_effort, reviewer_hard=reviewer_hard, rev_eff_primary=rev_eff_primary,
         rev_eff_fallback=rev_eff_fallback, rev_fb_deferred=rev_fb_deferred, skip_review=skip_review,
-        effective_auto_prune=effective_auto_prune, timeout_override=timeout_override,
-        reviewer_timeout_override=reviewer_timeout_override, verify_timeout=verify_timeout,
-        max_output_tokens=max_output_tokens, max_model_request_retries=max_model_request_retries,
-        max_turns_override=max_turns_override, context_window_override=context_window_override,
-        max_turns_supported=max_turns_supported, context_window_supported=context_window_supported,
-        binary=binary, quiet=quiet, on_event=on_event, transient_retry_delay=transient_retry_delay,
+        effective_auto_prune=effective_auto_prune, verify_timeout=verify_timeout, quiet=quiet, on_event=on_event,
         preflight_paths=preflight_paths, preflight_warnings=preflight_warnings,
         run_verify_fn=run_verify_commands, append_trial_metric_fn=_append_trial_metric,
-        prune_jobs_fn=prune_jobs, round_seq=round_seq, session_credits=session_credits,
+        prune_jobs_fn=prune_jobs, round_seq=round_seq,
     )
 
     try:

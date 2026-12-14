@@ -122,12 +122,12 @@ def run_stage1_executor(ctx: RunContext) -> dict[str, Any] | None:
                 effort=cand_eff,
                 resume_session_id=resume_sid,
                 round_dir=rdir,
-                timeout=ctx.timeout_for(cand_model, effort=cand_eff),
-                binary=ctx.binary,
-                max_output_tokens=ctx.max_output_tokens,
-                max_model_request_retries=ctx.max_model_request_retries,
+                timeout=ctx.calls.timeout_for(cand_model, effort=cand_eff),
+                binary=ctx.calls.binary,
+                max_output_tokens=ctx.calls.max_output_tokens,
+                max_model_request_retries=ctx.calls.max_model_request_retries,
             )
-            ctx.verify_accounted_effort(res, cand_eff)
+            ctx.ledger.verify_accounted_effort(res, cand_eff)
             saved_response_path = _save_round_files(rdir, prompt, res)
             ctx.executor_log = saved_response_path
             after_round = capture_snapshot(ctx.exec_cwd, audit_logs=ctx.audit_list, deny_globs=ctx.deny_list)
@@ -157,7 +157,7 @@ def run_stage1_executor(ctx: RunContext) -> dict[str, Any] | None:
                 result=res,
                 parsed_dict=parsed.to_dict(),
                 gate_obj=gate,
-                delta_credits=ctx.attempts[-1]["delta_credits"],
+                delta_credits=ctx.ledger.attempts[-1]["delta_credits"],
                 response_path=saved_response_path,
             )
             ctx.emit_phase(
@@ -180,8 +180,8 @@ def run_stage1_executor(ctx: RunContext) -> dict[str, Any] | None:
                         "verified_effort": res.verified_effort,
                         "fallback_used": idx > 0,
                         "duration_ms": res.duration_ms,
-                        "credits": ctx.attempts[-1]["delta_credits"],
-                        "permission_denials_count": ctx.attempts_permission_denials("executor", "fix"),
+                        "credits": ctx.ledger.attempts[-1]["delta_credits"],
+                        "permission_denials_count": ctx.ledger.attempts_permission_denials("executor", "fix"),
                     },
                     reviewer_meta=None,
                     touched_files=list(gate.touched_files),
@@ -213,8 +213,8 @@ def run_stage1_executor(ctx: RunContext) -> dict[str, Any] | None:
                         "verified_effort": res.verified_effort,
                         "fallback_used": ctx.executor_fallback_used,
                         "duration_ms": res.duration_ms,
-                        "credits": ctx.attempts[-1]["delta_credits"],
-                        "permission_denials_count": ctx.attempts_permission_denials("executor", "fix"),
+                        "credits": ctx.ledger.attempts[-1]["delta_credits"],
+                        "permission_denials_count": ctx.ledger.attempts_permission_denials("executor", "fix"),
                     },
                     reviewer_meta=None,
                     touched_files=ctx.exec_gate_touched,
@@ -265,8 +265,8 @@ def run_stage1_executor(ctx: RunContext) -> dict[str, Any] | None:
         "verified_effort": ctx.exec_result.verified_effort,
         "fallback_used": ctx.executor_fallback_used,
         "duration_ms": ctx.exec_result.duration_ms,
-        "credits": ctx.attempts[-1]["delta_credits"],
-        "permission_denials_count": ctx.attempts_permission_denials("executor", "fix"),
+        "credits": ctx.ledger.attempts[-1]["delta_credits"],
+        "permission_denials_count": ctx.ledger.attempts_permission_denials("executor", "fix"),
     }
     return None
 
@@ -332,10 +332,10 @@ def run_fix_round(
             effort=ctx.actual_executor_effort,
             resume_session_id=ctx.actual_executor_sid,
             round_dir=rdir,
-            timeout=ctx.timeout_for(ctx.actual_executor, effort=ctx.actual_executor_effort),
-            binary=ctx.binary,
-            max_output_tokens=ctx.max_output_tokens,
-            max_model_request_retries=ctx.max_model_request_retries,
+            timeout=ctx.calls.timeout_for(ctx.actual_executor, effort=ctx.actual_executor_effort),
+            binary=ctx.calls.binary,
+            max_output_tokens=ctx.calls.max_output_tokens,
+            max_model_request_retries=ctx.calls.max_model_request_retries,
         )
     except RelayError as exc:
         if exc.code not in RECOVERABLE_FALLBACK_CODES:
@@ -355,7 +355,7 @@ def run_fix_round(
             inferred_verdict=ctx.active_inferred_verdict,
             error_info=exc.to_dict(),
         )
-    ctx.verify_accounted_effort(res, ctx.actual_executor_effort)
+    ctx.ledger.verify_accounted_effort(res, ctx.actual_executor_effort)
     saved_fix_response_path = _save_round_files(rdir, fix_prompt, res)
     ctx.executor_log = saved_fix_response_path
     after_fix = capture_snapshot(ctx.exec_cwd, audit_logs=ctx.audit_list, deny_globs=ctx.deny_list)
@@ -378,8 +378,8 @@ def run_fix_round(
     ctx.actual_executor_sid = res.native_session_id or ctx.actual_executor_sid
     assert ctx.executor_meta is not None
     ctx.executor_meta["duration_ms"] = (ctx.executor_meta.get("duration_ms") or 0) + res.duration_ms
-    ctx.executor_meta["permission_denials_count"] = ctx.attempts_permission_denials("executor", "fix")
-    fix_delta_credits = ctx.attempts[-1]["delta_credits"]
+    ctx.executor_meta["permission_denials_count"] = ctx.ledger.attempts_permission_denials("executor", "fix")
+    fix_delta_credits = ctx.ledger.attempts[-1]["delta_credits"]
     if _is_number(fix_delta_credits):
         ctx.executor_meta["credits"] = round(
             (ctx.executor_meta.get("credits") or 0.0) + float(fix_delta_credits), 6

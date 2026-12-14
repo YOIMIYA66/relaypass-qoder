@@ -315,8 +315,8 @@ def record_failed_round(
     if kind in ("timeout", "max_turns") and delta_credits is None:
         record["credits_unknown"] = True
 
-    if ctx.attempts:
-        ctx.attempts[-1].update({
+    if ctx.ledger.attempts:
+        ctx.ledger.attempts[-1].update({
             "assistant_turns": telemetry["assistant_turns"],
             "tool_calls": telemetry["tool_calls"],
             "last_tool": telemetry["last_tool"],
@@ -378,11 +378,11 @@ def finalize_report(
         "patch_path": ctx.patch_path,
         "verify": verify_compact,
         "fallback_events": ctx.fallback_events,
-        "attempts": ctx.attempts,
-        "permission_denials_count": ctx.total_permission_denials(),
-        "unaccounted_timeout_rounds": _unaccounted_timeout_rounds(ctx.attempts),
-        "failed_credits": ctx.failed_credits_sum if ctx.has_failed_credits else None,
-        "failed_duration_ms": ctx.failed_duration_ms,
+        "attempts": ctx.ledger.attempts,
+        "permission_denials_count": ctx.ledger.total_permission_denials(),
+        "unaccounted_timeout_rounds": _unaccounted_timeout_rounds(ctx.ledger.attempts),
+        "failed_credits": ctx.ledger.failed_credits_sum if ctx.ledger.has_failed_credits else None,
+        "failed_duration_ms": ctx.ledger.failed_duration_ms,
         "audit_delivered": bool(
             ctx.route.permission_mode == "read_only" and review_status in ("PASS", "CHANGES_REQUESTED")
         ),
@@ -501,11 +501,11 @@ def handle_unhandled_exception(
             "executor": ctx.executor_meta,
             "reviewer": ctx.reviewer_meta,
             "fallback_events": ctx.fallback_events,
-            "attempts": ctx.attempts,
-            "permission_denials_count": ctx.total_permission_denials(),
-            "unaccounted_timeout_rounds": _unaccounted_timeout_rounds(ctx.attempts),
-            "failed_credits": ctx.failed_credits_sum if ctx.has_failed_credits else None,
-            "failed_duration_ms": ctx.failed_duration_ms,
+            "attempts": ctx.ledger.attempts,
+            "permission_denials_count": ctx.ledger.total_permission_denials(),
+            "unaccounted_timeout_rounds": _unaccounted_timeout_rounds(ctx.ledger.attempts),
+            "failed_credits": ctx.ledger.failed_credits_sum if ctx.ledger.has_failed_credits else None,
+            "failed_duration_ms": ctx.ledger.failed_duration_ms,
             "error": error_info,
             "preflight_warnings": list(ctx.preflight_warnings),
         }

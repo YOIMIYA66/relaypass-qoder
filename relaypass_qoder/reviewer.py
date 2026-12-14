@@ -213,11 +213,11 @@ def _run_trailer_clarification(
     updated_summary_entry = review_summary_entry
     try:
         clar_timeout = min(
-            ctx.timeout_for(rmodel, effort=reff, is_reviewer=True),
+            ctx.calls.timeout_for(rmodel, effort=reff, is_reviewer=True),
             ctx.profile.policy.clarification_timeout,
         )
         clar_kwargs: dict[str, Any] = {}
-        if ctx.max_turns_supported:
+        if ctx.calls.max_turns_supported:
             clar_kwargs["max_turns"] = ctx.profile.policy.clarification_max_turns
         clar_res = run_round_resilient(
             ctx,
@@ -232,12 +232,12 @@ def _run_trailer_clarification(
             resume_session_id=res.native_session_id,
             round_dir=clar_dir,
             timeout=clar_timeout,
-            binary=ctx.binary,
-            max_output_tokens=ctx.max_output_tokens,
-            max_model_request_retries=ctx.max_model_request_retries,
+            binary=ctx.calls.binary,
+            max_output_tokens=ctx.calls.max_output_tokens,
+            max_model_request_retries=ctx.calls.max_model_request_retries,
             **clar_kwargs,
         )
-        ctx.verify_accounted_effort(clar_res, reff)
+        ctx.ledger.verify_accounted_effort(clar_res, reff)
         clar_response_path = _save_round_files(clar_dir, clar_prompt, clar_res)
         after_clar = capture_snapshot(ctx.exec_cwd, audit_logs=ctx.audit_list, deny_globs=ctx.deny_list)
         stage2_peer_globs.update(ctx.store.peer_worker_allow_globs(ctx.rid, cwd=ctx.exec_cwd))
@@ -250,11 +250,11 @@ def _run_trailer_clarification(
             allow_non_git=ctx.allow_non_git,
             ignore_peer_globs=sorted(stage2_peer_globs),
         )
-        clar_delta_credits = ctx.attempts[-1]["delta_credits"]
+        clar_delta_credits = ctx.ledger.attempts[-1]["delta_credits"]
         next_reviewer_meta["duration_ms"] = int(
             next_reviewer_meta.get("duration_ms") or 0
         ) + clar_res.duration_ms
-        next_reviewer_meta["permission_denials_count"] = ctx.attempts_permission_denials(
+        next_reviewer_meta["permission_denials_count"] = ctx.ledger.attempts_permission_denials(
             "reviewer", "reviewer_clarify"
         )
         if _is_number(clar_delta_credits):
@@ -482,10 +482,10 @@ def run_stage2_review_loop(ctx: RunContext) -> dict[str, Any]:
                         effort=reff,
                         resume_session_id=resume_sid,
                         round_dir=rdir,
-                        timeout=ctx.timeout_for(rmodel, effort=reff, is_reviewer=True),
-                        binary=ctx.binary,
-                        max_output_tokens=ctx.max_output_tokens,
-                        max_model_request_retries=ctx.max_model_request_retries,
+                        timeout=ctx.calls.timeout_for(rmodel, effort=reff, is_reviewer=True),
+                        binary=ctx.calls.binary,
+                        max_output_tokens=ctx.calls.max_output_tokens,
+                        max_model_request_retries=ctx.calls.max_model_request_retries,
                     )
                 except RelayError as warm_exc:
                     # Safe automatic cold-start degrade: one cold retry on the same model/effort
@@ -536,12 +536,12 @@ def run_stage2_review_loop(ctx: RunContext) -> dict[str, Any]:
                         effort=reff,
                         resume_session_id=None,
                         round_dir=rdir,
-                        timeout=ctx.timeout_for(rmodel, effort=reff, is_reviewer=True),
-                        binary=ctx.binary,
-                        max_output_tokens=ctx.max_output_tokens,
-                        max_model_request_retries=ctx.max_model_request_retries,
+                        timeout=ctx.calls.timeout_for(rmodel, effort=reff, is_reviewer=True),
+                        binary=ctx.calls.binary,
+                        max_output_tokens=ctx.calls.max_output_tokens,
+                        max_model_request_retries=ctx.calls.max_model_request_retries,
                     )
-                ctx.verify_accounted_effort(res, reff)
+                ctx.ledger.verify_accounted_effort(res, reff)
                 saved_reviewer_path = _save_round_files(rdir, rev_prompt, res)
                 ctx.reviewer_log = saved_reviewer_path
                 after_rev = capture_snapshot(ctx.exec_cwd, audit_logs=ctx.audit_list, deny_globs=ctx.deny_list)
@@ -557,7 +557,7 @@ def run_stage2_review_loop(ctx: RunContext) -> dict[str, Any]:
                 )
                 prev_rev_dur = (ctx.reviewer_meta.get("duration_ms") or 0) if ctx.reviewer_meta else 0
                 prev_rev_cred = ctx.reviewer_meta.get("credits") if ctx.reviewer_meta else None
-                rev_delta_credits = ctx.attempts[-1]["delta_credits"]
+                rev_delta_credits = ctx.ledger.attempts[-1]["delta_credits"]
                 merged_rev_cred = (
                     round((float(prev_rev_cred) if _is_number(prev_rev_cred) else 0.0) + float(rev_delta_credits), 6)
                     if _is_number(rev_delta_credits)
@@ -570,7 +570,7 @@ def run_stage2_review_loop(ctx: RunContext) -> dict[str, Any]:
                     "fallback_used": is_fb,
                     "duration_ms": prev_rev_dur + res.duration_ms,
                     "credits": merged_rev_cred,
-                    "permission_denials_count": ctx.attempts_permission_denials("reviewer", "reviewer_clarify"),
+                    "permission_denials_count": ctx.ledger.attempts_permission_denials("reviewer", "reviewer_clarify"),
                 }
                 parsed_rev_now = _parse_qoder_review(res.response_text)
                 parsed_rev_turn = {
