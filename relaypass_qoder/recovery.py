@@ -6,15 +6,20 @@ import contextlib
 import inspect
 import json
 import threading
+import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from relaypass.adapters.base import BackendAdapter
 from relaypass.adapters.qoder import QoderAdapter
 from relaypass.core import RelayError, RoundResult
 
 from .config import resolve_effort_strict
+from .reporting import record_failed_round
 from .telemetry import _read_transcript_context_window
+
+if TYPE_CHECKING:
+    from .context import RunContext
 
 # Errors eligible for 1 fallback switch (runtime / upstream availability / truncation / timeout).
 # Policy, effort-downgrade, tool-leak, and safety-gate errors NEVER silently fall back.
@@ -250,3 +255,117 @@ def _verify_effort_post_round(result: RoundResult, requested_effort: str) -> Non
                 f"Model {result.model!r} failed native reasoning-effort verification for {requested_effort!r}: {w}",
                 details={"model": result.model, "requested_effort": requested_effort, "warning": w},
             )
+
+
+def run_round_resilient(
+    ctx: RunContext,
+    *,
+    round_dir: Path,
+    label: str,
+    stage: str,
+    round_index: int,
+    **kwargs: Any,
+) -> RoundResult:
+    if ctx.max_turns_supported and "max_turns" not in kwargs:
+        effective_max_turns = ctx.max_turns_for(str(kwargs.get("model") or ""))
+        if effective_max_turns is not None:
+            kwargs["max_turns"] = effective_max_turns
+    if ctx.context_window_supported and "context_window" not in kwargs:
+        effective_cw = ctx.context_window_for(str(kwargs.get("model") or ""))
+        if effective_cw is not None:
+            kwargs["context_window"] = effective_cw
+
+    def _record_failure(
+        exc: RelayError,
+        delta: float | None,
+        started_at: float,
+        record_dir: Path,
+        call_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        active_kwargs = call_kwargs if call_kwargs is not None else kwargs
+        record_failed_round(
+            ctx,
+            record_dir,
+            round_index=round_index,
+            model=active_kwargs.get("model"),
+            effort=active_kwargs.get("effort"),
+            role=active_kwargs.get("role"),
+            prompt=str(active_kwargs.get("prompt") or ""),
+            exc=exc,
+            delta_credits=delta,
+            duration_ms=max(0, round((time.perf_counter() - started_at) * 1000)),
+            resume_session_id=active_kwargs.get("resume_session_id"),
+        )
+
+    started = time.perf_counter()
+    try:
+        result = ctx.adapter.run_round(round_dir=round_dir, **kwargs)
+        ctx.account_attempt(stage=stage, started=started, result=result, **kwargs)
+        return result
+    except RelayError as exc:
+        enriched = _enrich_qoder_error(exc, round_dir)
+        delta = ctx.account_attempt(
+            stage=stage,
+            started=started,
+            error=enriched,
+            **kwargs,
+        )
+        resume_sid = _is_resumable_network_error(enriched)
+        if resume_sid is not None:
+            ctx.progress(
+                f"{label}: transient network drop ({enriched.code}); warm-resuming session {resume_sid[:8]} once...",
+            )
+            if ctx.transient_retry_delay > 0:
+                time.sleep(ctx.transient_retry_delay)
+            ctx.emit_phase(
+                "transient_resume_retry",
+                stage=stage,
+                model=kwargs.get("model"),
+                session_id=resume_sid,
+                error_code=enriched.code,
+            )
+            retry_dir = round_dir / "retry_resume"
+            retry_dir.mkdir(parents=True, exist_ok=True)
+            retry_kwargs = dict(kwargs)
+            retry_kwargs["resume_session_id"] = resume_sid
+            retry_kwargs["prompt"] = (
+                "The previous turn was interrupted by a transient network error before completion. "
+                "Continue from where you left off in this session, verify your work, and finish with the "
+                "required final trailer."
+            )
+            retry_started = time.perf_counter()
+            try:
+                result = ctx.adapter.run_round(round_dir=retry_dir, **retry_kwargs)
+                ctx.account_attempt(stage=stage, started=retry_started, result=result, **retry_kwargs)
+                return result
+            except RelayError as retry_exc:
+                retry_enriched = _enrich_qoder_error(retry_exc, retry_dir)
+                retry_delta = ctx.account_attempt(
+                    stage=stage,
+                    started=retry_started,
+                    error=retry_enriched,
+                    **retry_kwargs,
+                )
+                _record_failure(retry_enriched, retry_delta, retry_started, retry_dir, retry_kwargs)
+                raise retry_enriched from exc
+        if not _is_zero_turn_transient_error(enriched):
+            _record_failure(enriched, delta, started, round_dir)
+            raise enriched from exc
+        ctx.progress(f"{label}: zero-turn transient error ({exc.message}); retrying once...")
+        if ctx.transient_retry_delay > 0:
+            time.sleep(ctx.transient_retry_delay)
+        started = time.perf_counter()
+        try:
+            result = ctx.adapter.run_round(round_dir=round_dir, **kwargs)
+            ctx.account_attempt(stage=stage, started=started, result=result, **kwargs)
+            return result
+        except RelayError as exc2:
+            exc2 = _enrich_qoder_error(exc2, round_dir)
+            delta2 = ctx.account_attempt(
+                stage=stage,
+                started=started,
+                error=exc2,
+                **kwargs,
+            )
+            _record_failure(exc2, delta2, started, round_dir)
+            raise exc2 from exc

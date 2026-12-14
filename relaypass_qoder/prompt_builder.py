@@ -249,6 +249,80 @@ def _build_prior_review_block(findings: list[str], review_summary: str, fix_summ
     )
 
 
+def _build_fallback_handoff_brief(
+    brief: str,
+    *,
+    previous_model: str,
+    error_code: str,
+    partial_files: list[str],
+    diff_stat: str,
+) -> str:
+    files_bullet = "\n".join(f"- `{p}`" for p in partial_files[:30])
+    stat_block = f"\n{_fence_block(diff_stat[:3000])}\n" if diff_stat else "\n"
+    return (
+        f"{brief.strip()}\n\n"
+        "[Fallback Handoff Note]\n"
+        f"The previous primary executor ({previous_model}) did not complete "
+        f"({error_code}), leaving partial edits already in the workspace:\n"
+        f"{files_bullet}\n"
+        f"{stat_block}"
+        "Inspect the existing working-tree changes first and complete/fix only what remains."
+    )
+
+
+def _build_fix_round_prompt(
+    feedback: str,
+    *,
+    route: RouteSpec,
+    fix_round: int,
+    max_fix_rounds: int,
+    allow_globs: list[str],
+    deny_globs: list[str],
+    audit_logs: list[str],
+    forbid_commit: bool,
+    verify_cmds: list[str],
+) -> str:
+    scope_lines: list[str] = []
+    if route.permission_mode == "read_only":
+        scope_lines.append("- STRICTLY READ-ONLY: do NOT modify any file.")
+    else:
+        if allow_globs:
+            scope_lines.append(
+                f"- Allowed file modifications (globs): {', '.join(allow_globs)}. Do NOT touch files outside this allowlist."
+            )
+        if deny_globs:
+            scope_lines.append(f"- Forbidden paths (NEVER read/modify): {', '.join(deny_globs)}.")
+        if audit_logs:
+            scope_lines.append(f"- Protected audit logs (must remain unchanged): {', '.join(audit_logs)}.")
+        if forbid_commit:
+            scope_lines.append(
+                "- Do NOT run `git commit`, `git push`, `git reset`, or `git checkout` — only the Coordinator commits."
+            )
+        if verify_cmds:
+            scope_lines.append(
+                "- Local verification commands (must pass before finishing): "
+                + ", ".join(f"`{c}`" for c in verify_cmds)
+            )
+    restated = "\n".join(scope_lines) if scope_lines else "- (no additional scope restrictions)"
+    return (
+        f"[relaypass-qoder · Fix Round {fix_round}/{max_fix_rounds}]\n\n"
+        "Restated scope rules (unchanged from Stage 1):\n"
+        f"{restated}\n\n"
+        f"{feedback.strip()}\n\n"
+        "Fix ONLY the concrete issues above while keeping changes minimal, then finish with the required RELAY_STATUS trailer."
+    )
+
+
+def _build_clarification_prompt() -> str:
+    return (
+        "Your previous review omitted a valid final trailer. Do NOT re-read the codebase or add "
+        "new findings; output ONLY the final trailer lines:\n"
+        "REVIEW_VERDICT: PASS | CHANGES_REQUESTED | BLOCKED\n"
+        "REVIEW_SUMMARY: <one concise sentence>\n"
+        "RELAY_REASON: <only if BLOCKED, else blank>"
+    )
+
+
 def _build_fix_feedback(rev_result: RoundResult, rev_parsed: dict[str, Any], reviewer_model: str) -> str:
     blocking = _blocking_findings(list(rev_parsed.get("findings") or []))
     if blocking:
