@@ -13,7 +13,6 @@ Hard engineering invariants enforced in code:
 from __future__ import annotations
 
 import contextlib
-import difflib
 import inspect
 import json
 import os
@@ -26,8 +25,14 @@ from pathlib import Path
 from typing import Any
 
 from relaypass.adapters.base import BackendAdapter
-from relaypass.adapters.qoder import QoderAdapter
-from relaypass.core import RelayError, RoundResult, parse_turn_response, utc_now
+from relaypass.adapters.qoder import QoderAdapter, parse_stream_json
+from relaypass.core import (
+    RelayError,
+    RoundResult,
+    extract_blocking_findings,
+    parse_turn_response,
+    utc_now,
+)
 from relaypass.policy import (
     WorkspaceSnapshot,
     backup_pre_dirty_files,
@@ -45,6 +50,7 @@ from relaypass.policy import (
 )
 from relaypass.policy_content import validate_content_gate_args
 from relaypass.process import file_lock
+from relaypass.runner_rereview import build_incremental_fix_diff, capture_text_files
 from relaypass.store import JobStore
 
 from . import __version__
@@ -79,9 +85,6 @@ _VERDICT_RE = re.compile(
     re.IGNORECASE,
 )
 _FINDING_RE = re.compile(r"^\s*[-*]\s*(?:\*\*)?(P[0-3]|BLOCKER|HIGH|MEDIUM)\b.*", re.IGNORECASE)
-_BLOCKING_FINDING_RE = re.compile(
-    r"^\s*[-*]\s*(?:\*\*)?(?:P[0-2]|BLOCKER|HIGH|MEDIUM)\b", re.IGNORECASE
-)
 _SINGLE_VERDICT_RE = re.compile(r"^(PASS|CHANGES_REQUESTED|FAIL|BLOCKED)[.,;:!?]?$", re.IGNORECASE)
 # Resume failures on a stale/mismatched native session are safe to degrade to a cold start.
 SESSION_RESUME_CODES = frozenset({"qoder_session_mismatch", "qoder_session_invalid"})
@@ -241,11 +244,16 @@ def _extract_partial_stream_telemetry(exc: RelayError, round_dir: Path) -> dict[
     if telemetry["stdout_bytes"] is None:
         telemetry["stdout_bytes"] = len(raw_text.encode("utf-8"))
 
-    parsed_assistant_turns = 0
-    seen_assistant_ids: set[str] = set()
-    parsed_tool_calls = 0
-    parsed_last_tool: str | None = None
+    parsed_events = parse_stream_json(raw_text)
+    parsed_assistant_turns = int(parsed_events.get("assistant_turns") or 0)
+    parsed_tool_calls = int(parsed_events.get("tool_calls") or 0)
+    parsed_last_tool = parsed_events.get("last_tool")
+    if not isinstance(parsed_last_tool, str) or not parsed_last_tool:
+        parsed_last_tool = None
+
     parsed_denials = 0
+    standalone_tool_calls = 0
+    chronological_last_tool: str | None = None
     saw_structured_event = False
     for line in raw_text.splitlines():
         stripped = line.strip()
@@ -257,30 +265,22 @@ def _extract_partial_stream_telemetry(exc: RelayError, round_dir: Path) -> dict[
                 continue
             saw_structured_event = True
             event_type = str(event.get("type") or "")
-            if event_type in ("assistant", "assistant_message"):
+            if event_type == "assistant":
                 msg = event.get("message")
-                msg_id = msg.get("id") if isinstance(msg, dict) else None
-                if isinstance(msg_id, str) and msg_id.strip():
-                    key = msg_id.strip()
-                    if key not in seen_assistant_ids:
-                        seen_assistant_ids.add(key)
-                        parsed_assistant_turns += 1
-                else:
-                    parsed_assistant_turns += 1
-                if isinstance(msg, dict):
-                    content = msg.get("content")
-                    if isinstance(content, list):
-                        for blk in content:
-                            if isinstance(blk, dict) and blk.get("type") == "tool_use":
-                                parsed_tool_calls += 1
-                                blk_name = blk.get("name")
-                                if isinstance(blk_name, str) and blk_name:
-                                    parsed_last_tool = blk_name
-            tool_name = event.get("tool_name") or event.get("name")
-            if event_type in ("tool_use", "tool_call") or tool_name:
-                parsed_tool_calls += 1
+                content = msg.get("content") if isinstance(msg, dict) else None
+                if isinstance(content, list):
+                    for blk in content:
+                        if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                            blk_name = blk.get("name")
+                            if isinstance(blk_name, str) and blk_name:
+                                chronological_last_tool = blk_name
+            # `parse_stream_json` only counts nested `message.content` tool_use blocks;
+            # count standalone top-level tool events here without double-counting.
+            if event_type in ("tool_use", "tool_call"):
+                standalone_tool_calls += 1
+                tool_name = event.get("tool_name") or event.get("name")
                 if isinstance(tool_name, str) and tool_name:
-                    parsed_last_tool = tool_name
+                    chronological_last_tool = tool_name
             parsed_denials += _permission_denial_count(event.get("permission_denials"))
             if "permission_denials_count" in event:
                 parsed_denials += _permission_denial_count(event.get("permission_denials_count"))
@@ -289,9 +289,9 @@ def _extract_partial_stream_telemetry(exc: RelayError, round_dir: Path) -> dict[
         if telemetry["assistant_turns"] is None:
             telemetry["assistant_turns"] = parsed_assistant_turns
         if telemetry["tool_calls"] is None:
-            telemetry["tool_calls"] = parsed_tool_calls
+            telemetry["tool_calls"] = parsed_tool_calls + standalone_tool_calls
         if telemetry["last_tool"] is None:
-            telemetry["last_tool"] = parsed_last_tool
+            telemetry["last_tool"] = chronological_last_tool or parsed_last_tool
         if not telemetry["permission_denials_count"]:
             telemetry["permission_denials_count"] = parsed_denials
     return telemetry
@@ -405,9 +405,7 @@ def _load_prompt_template(name: str) -> str:
     return p.read_text(encoding="utf-8")
 
 
-def _blocking_findings(findings: list[str]) -> list[str]:
-    """Keep only blocking severity bullets (P0/P1/P2/BLOCKER/HIGH/MEDIUM), strictly excluding P3 advisories."""
-    return [f for f in findings if _BLOCKING_FINDING_RE.match(f)]
+_blocking_findings = extract_blocking_findings
 
 
 def _parse_qoder_review(text: str) -> dict[str, Any]:
@@ -538,60 +536,8 @@ def _git_diff_stat(cwd: Path, touched_files: list[str]) -> str:
         return ""
 
 
-def _capture_text_files(cwd: Path, rel_paths: list[str], *, max_bytes: int = 256 * 1024) -> dict[str, str]:
-    """Read UTF-8 text content of existing regular non-symlink files; silently skip missing/binary/oversized."""
-    texts: dict[str, str] = {}
-    for rel in rel_paths:
-        path = cwd / rel
-        try:
-            if path.is_symlink() or not path.is_file():
-                continue
-            if path.stat().st_size > max_bytes:
-                continue
-            texts[rel] = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-    return texts
-
-
-def _build_incremental_fix_diff(
-    before_texts: dict[str, str],
-    cwd: Path,
-    touched_after: list[str],
-    *,
-    max_chars: int = 14000,
-) -> str:
-    """Unified diff of workspace text changes made during the latest fix round only."""
-    paths = sorted(set(before_texts) | set(touched_after))
-    after_texts = _capture_text_files(cwd, paths)
-    chunks: list[str] = []
-    for rel in paths:
-        old = before_texts.get(rel)
-        new = after_texts.get(rel)
-        if old is None and new is None:
-            continue
-        if old is None:
-            old = ""
-        if new is None:
-            if (cwd / rel).exists():
-                # Present but binary/oversized post-fix; rely on the git fallback below.
-                continue
-            new = ""
-        if old == new:
-            continue
-        diff = difflib.unified_diff(
-            old.splitlines(keepends=True),
-            new.splitlines(keepends=True),
-            fromfile=f"a/{rel}",
-            tofile=f"b/{rel}",
-        )
-        rendered = "".join(diff)
-        if rendered:
-            chunks.append(rendered)
-    text = "".join(chunks)
-    if text.strip():
-        return text[:max_chars]
-    return git_diff_excerpt(cwd, touched_after, max_chars=max_chars)
+_capture_text_files = capture_text_files
+_build_incremental_fix_diff = build_incremental_fix_diff
 
 
 def _build_rereview_resume_prompt(
@@ -2714,9 +2660,8 @@ def run_task(
                                 original_findings = list(parsed_rev_now["findings"])
                                 clar_findings = list(parsed_clar["findings"])
                                 merged_findings = clar_findings or original_findings
-                                if parsed_clar["verdict"] == "PASS" and any(
-                                    _BLOCKING_FINDING_RE.match(f)
-                                    for f in (clar_findings + original_findings)
+                                if parsed_clar["verdict"] == "PASS" and _blocking_findings(
+                                    clar_findings + original_findings
                                 ):
                                     parsed_clar["verdict"] = "CHANGES_REQUESTED"
                                     parsed_clar["inferred"] = True

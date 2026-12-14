@@ -23,7 +23,7 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Quality Assurance",
 ]
-dependencies = ["relaypass>=1.6.0"]
+dependencies = ["relaypass>=1.7.1"]
 
 [project.urls]
 Homepage = "https://github.com/YOIMIYA66/relaypass-qoder"
