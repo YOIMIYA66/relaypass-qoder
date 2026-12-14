@@ -1,4 +1,4 @@
-# relaypass-Qoder Frozen Profile (Three-Model Pool · Six Routes · v0.7.4)
+# relaypass-Qoder Frozen Profile (Three-Model Pool · Six Routes · v0.7.5)
 # Kept completely external to the neutral `relaypass` core repository.
 
 [policy]
@@ -8,6 +8,8 @@ max_concurrent = 6
 max_fix_rounds = 1
 max_executor_fallbacks = 1
 max_reviewer_fallbacks = 1
+clarification_max_turns = 1
+clarification_timeout = 90
 forbid_self_review = true
 forbid_commit = true
 trial_window_min = 10

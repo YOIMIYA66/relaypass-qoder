@@ -654,6 +654,31 @@ def _load_prompt_template(name: str) -> str:
 
 
 _blocking_findings = extract_blocking_findings
+_REPORT_FINDINGS_CAP = 20
+
+
+def _dedupe_preserve_order(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _cap_display_findings(findings: list[str], *, limit: int = _REPORT_FINDINGS_CAP) -> list[str]:
+    """Keep all blocking P0-P2 findings first, filling any remaining display slots with advisories."""
+    unique = _dedupe_preserve_order(list(findings))
+    if len(unique) <= limit:
+        return unique
+    blocking = _blocking_findings(unique)
+    if not blocking:
+        return unique[:limit]
+    blocking_set = set(blocking)
+    advisories = [item for item in unique if item not in blocking_set]
+    remaining = max(0, limit - len(blocking))
+    return blocking + advisories[:remaining]
 
 
 def _parse_qoder_review(text: str) -> dict[str, Any]:
@@ -720,7 +745,8 @@ def _parse_qoder_review(text: str) -> dict[str, Any]:
         else:
             summary = summary or "Reviewer omitted an explicit REVIEW_VERDICT trailer (fail-closed)."
 
-    contradictory_pass = tok == "PASS" and bool(_blocking_findings(findings))
+    blocking_findings = _blocking_findings(findings)
+    contradictory_pass = tok == "PASS" and bool(blocking_findings)
     if contradictory_pass:
         verdict, inferred = "CHANGES_REQUESTED", True
         annotation = "Contradictory PASS with P0/P1/P2 findings; failed closed to CHANGES_REQUESTED."
@@ -732,8 +758,8 @@ def _parse_qoder_review(text: str) -> dict[str, Any]:
         "contradictory_pass": contradictory_pass,
         "summary": summary,
         "reason": reason,
-        "findings": findings[:20],
-        "blocking_findings": _blocking_findings(findings)[:20],
+        "findings": findings,
+        "blocking_findings": blocking_findings,
     }
 
 
@@ -1971,7 +1997,7 @@ def run_task(
             "reviewer": reviewer_meta,
             "executor_summary": executor_summary,
             "review_summary": review_summary,
-            "findings": findings,
+            "findings": _cap_display_findings(list(findings)),
             "touched_files": touched_files,
             "diff_stat": diff_stat,
             "patch_path": patch_path,
@@ -2603,10 +2629,73 @@ def run_task(
                 )
             return True, None
 
+        def _run_verify_and_gate(
+            *,
+            review_status: str,
+            reviewer_meta_arg: dict[str, Any] | None = None,
+            review_summary_arg: str = "",
+            inferred_verdict_arg: bool = False,
+        ) -> tuple[Any, dict[str, Any] | None]:
+            nonlocal exec_gate_touched
+            peer_before_verify = store.peer_worker_allow_globs(rid, cwd=exec_cwd)
+            vr = _run_and_save_verify()
+            after_verify = capture_snapshot(exec_cwd, audit_logs=audit_list, deny_globs=deny_list)
+            peer_after_verify = store.peer_worker_allow_globs(rid, cwd=exec_cwd)
+            vgate = evaluate_gate(
+                initial_snap,
+                after_verify,
+                role=slot_role,
+                allow_globs=allow_list,
+                deny_globs=deny_list,
+                forbid_commit=forbid_commit,
+                allow_non_git=allow_non_git,
+                ignore_peer_globs=sorted(set(peer_before_verify) | set(peer_after_verify)),
+                cwd=exec_cwd,
+                max_files_changed=eff_max_files,
+                max_diff_lines=eff_max_diff,
+                block_secrets=eff_block_secrets,
+            )
+            exec_gate_touched = list(vgate.touched_files)
+            _emit_phase(
+                "gate_checked",
+                round_index=max(1, round_seq),
+                role=slot_role,
+                stage="verify",
+                passed=bool(vgate.passed),
+                touched_count=len(vgate.touched_files),
+                violations_count=len(vgate.violations),
+            )
+            if not vgate.passed:
+                gate_findings = list(vgate.violations)
+                if not vr.passed:
+                    gate_findings.append(_format_verify_finding(format_verify_failure(vr)))
+                return vr, _finalize(
+                    status="GATE_FAILED",
+                    review_status=review_status,
+                    first_pass_ok=False,
+                    executor_meta=executor_meta,
+                    reviewer_meta=reviewer_meta_arg,
+                    touched_files=exec_gate_touched,
+                    findings=gate_findings,
+                    executor_summary=exec_parsed_summary,
+                    review_summary=review_summary_arg,
+                    inferred_verdict=inferred_verdict_arg,
+                    error_info=_gate_error_info(
+                        list(vgate.violations),
+                        list(vgate.touched_files),
+                        allow_globs=allow_list,
+                        deny_globs=deny_list,
+                        role=slot_role,
+                    ),
+                )
+            return vr, None
+
         # Pre-review local verification loop (edit routes only)
         while route.permission_mode == "edit" and verify_list:
             _progress(quiet, f"Local verify running {len(verify_list)} command(s)...")
-            vr = _run_and_save_verify()
+            vr, gate_early = _run_verify_and_gate(review_status="NONE")
+            if gate_early is not None:
+                return gate_early
             if vr.passed:
                 _progress(quiet, "Local verify -> PASS")
                 break
@@ -2977,6 +3066,13 @@ def run_task(
                             clarification=True,
                         )
                         try:
+                            clar_timeout = min(
+                                _timeout_for(rmodel, effort=reff, is_reviewer=True),
+                                profile.policy.clarification_timeout,
+                            )
+                            clar_kwargs: dict[str, Any] = {}
+                            if max_turns_supported:
+                                clar_kwargs["max_turns"] = profile.policy.clarification_max_turns
                             clar_res = _run_round_resilient(
                                 label=f"Stage 2 clarification {rmodel}",
                                 stage="reviewer_clarify",
@@ -2988,10 +3084,11 @@ def run_task(
                                 effort=reff,
                                 resume_session_id=res.native_session_id,
                                 round_dir=clar_dir,
-                                timeout=_timeout_for(rmodel, effort=reff, is_reviewer=True),
+                                timeout=clar_timeout,
                                 binary=binary,
                                 max_output_tokens=max_output_tokens,
                                 max_model_request_retries=max_model_request_retries,
+                                **clar_kwargs,
                             )
                             _verify_accounted_effort(clar_res, reff)
                             clar_response_path = _save_round_files(clar_dir, clar_prompt, clar_res)
@@ -3025,10 +3122,9 @@ def run_task(
                             if clar_adopted:
                                 original_findings = list(parsed_rev_now["findings"])
                                 clar_findings = list(parsed_clar["findings"])
-                                merged_findings = clar_findings or original_findings
-                                if parsed_clar["verdict"] == "PASS" and _blocking_findings(
-                                    clar_findings + original_findings
-                                ):
+                                merged_findings = _dedupe_preserve_order(original_findings + clar_findings)
+                                combined_blocking = _blocking_findings(merged_findings)
+                                if parsed_clar["verdict"] == "PASS" and combined_blocking:
                                     parsed_clar["verdict"] = "CHANGES_REQUESTED"
                                     parsed_clar["inferred"] = True
                                     parsed_clar["contradictory_pass"] = True
@@ -3041,7 +3137,7 @@ def run_task(
                                         else annotation
                                     )
                                 parsed_clar["findings"] = merged_findings
-                                parsed_clar["blocking_findings"] = _blocking_findings(merged_findings)
+                                parsed_clar["blocking_findings"] = combined_blocking
                                 parsed_rev_now = parsed_clar
                                 review_summary_entry = {
                                     "round_index": round_seq,
@@ -3241,6 +3337,32 @@ def run_task(
                     inferred_verdict=inferred_v,
                 )
 
+            # Advisory-only (P3/LOW) CHANGES_REQUESTED with explicit trailer:
+            # preserve the reviewer's verdict & advisories for Coordinator triage without wasting a fix round.
+            if (
+                rev_parsed["findings"]
+                and not rev_parsed["blocking_findings"]
+                and not inferred_v
+            ):
+                advisory_note = "Advisory-only (P3/LOW) findings; skipped auto-fix round for Coordinator triage."
+                summary_text = (
+                    f"{rev_parsed['summary']} {advisory_note}".strip()
+                    if rev_parsed["summary"]
+                    else advisory_note
+                )
+                return _finalize(
+                    status="READY_FOR_COORDINATOR",
+                    review_status="CHANGES_REQUESTED",
+                    first_pass_ok=False,
+                    executor_meta=executor_meta,
+                    reviewer_meta=reviewer_meta,
+                    touched_files=exec_gate_touched,
+                    findings=rev_parsed["findings"],
+                    executor_summary=exec_parsed_summary,
+                    review_summary=summary_text,
+                    inferred_verdict=False,
+                )
+
             # CHANGES_REQUESTED: allow at most max_fix_rounds (frozen = 1), then escalate to Coordinator.
             if fix_rounds >= profile.policy.max_fix_rounds:
                 return _finalize(
@@ -3284,15 +3406,16 @@ def run_task(
                     ),
                 )
 
-            fix_diff_excerpt = _format_diff_excerpt(
-                _build_incremental_fix_diff(
-                    pre_fix_texts, exec_cwd, exec_gate_touched, max_chars=_DIFF_MAX_CHARS + 1
-                )
-            )
-
             # Re-verify locally after fix before re-reviewing (edit routes only)
             if route.permission_mode == "edit" and verify_list:
-                vr = _run_and_save_verify()
+                vr, gate_early = _run_verify_and_gate(
+                    review_status="CHANGES_REQUESTED",
+                    reviewer_meta_arg=reviewer_meta,
+                    review_summary_arg=rev_parsed["summary"],
+                    inferred_verdict_arg=inferred_v,
+                )
+                if gate_early is not None:
+                    return gate_early
                 if not vr.passed:
                     return _finalize(
                         status="VERIFY_FAILED",
@@ -3306,6 +3429,12 @@ def run_task(
                         review_summary=rev_parsed["summary"],
                         inferred_verdict=inferred_v,
                     )
+
+            fix_diff_excerpt = _format_diff_excerpt(
+                _build_incremental_fix_diff(
+                    pre_fix_texts, exec_cwd, exec_gate_touched, max_chars=_DIFF_MAX_CHARS + 1
+                )
+            )
     except BaseException as exc:
         if job_record is not None and not finalized:
             error_info = exc.to_dict() if isinstance(exc, RelayError) else {"code": "unexpected_error", "message": str(exc)}

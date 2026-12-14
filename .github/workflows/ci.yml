@@ -27,6 +27,22 @@ jobs:
           python -m build
           python -c "import glob, zipfile; wheels = glob.glob('dist/*.whl'); sdists = glob.glob('dist/*.tar.gz'); assert wheels and sdists; names = set(zipfile.ZipFile(wheels[0]).namelist()); required = {'relaypass_qoder/profiles/qoder-cn-flagships.toml', 'relaypass_qoder/prompts/executor.md', 'relaypass_qoder/prompts/reviewer.md'}; assert required <= names, f'missing {required - names}'"
 
+  min-deps:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install declared minimum relaypass==1.7.1 and test tools
+        run: |
+          python -m pip install --upgrade pip pytest mypy "relaypass==1.7.1"
+          python -m pip install --no-deps -e .
+      - name: Run mypy and tests against minimum dependency
+        run: |
+          python -B -X utf8 -m mypy --ignore-missing-imports relaypass_qoder
+          python -B -X utf8 -m pytest -q --tb=line
+
   test:
     strategy:
       fail-fast: false

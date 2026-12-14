@@ -4,9 +4,9 @@
 
 # relaypass-qoder
 
-**建立在严格中立 [`relaypass`](https://github.com/YOIMIYA66/relaypass) 之上的 Qoder CLI 三剑客（`DeepSeek-Flash`、`GLM-5.4`、`Qwen4-Max`）六路由开源伴生扩展。**
+**将 Qoder CLI 编程任务自动路由到三模型（`DeepSeek-Flash`、`GLM-5.4`、`Qwen4-Max`），内置跨家只读复核、容灾回退与原生 transcript 推理强度校验。**
 
-面向日常开发、重度重构、安全审计、仓库调研、前端脚本与科研实验六大场景，内置**原生 transcript 推理强度硬校验（Fail-Loud）**、**工具层纯只读跨家复核**、**双重回退防自审熔断**、**暖会话 `--resume` 增量复检**、**`--block-secrets` 内容门禁**与 **6 并发槽**——同时保持上游 `relaypass` 主仓 100% 厂商与模型中立。
+作为独立开源伴生扩展构建在严格中立的 [`relaypass`](https://github.com/YOIMIYA66/relaypass) 之上，零污染上游主仓。
 
 <p>
   <a href="https://github.com/YOIMIYA66/relaypass-qoder/actions/workflows/ci.yml"><img src="https://github.com/YOIMIYA66/relaypass-qoder/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
@@ -19,27 +19,34 @@
 
 [English](README.md) · **简体中文**
 
-[为什么做 relaypass-qoder](#为什么做-relaypass-qoder) · [三阶段工作流](#三阶段六路由协作与门禁架构) · [三剑客与六路由](#三剑客模型池与六路由矩阵) · [v0.7.x 降本特性](#v07x-返修与非交付效率包) · [安装](#安装) · [快速上手](#快速上手) · [退出码](#退出码与-relayreport) · [Agent Skill](skills/relaypass-qoder/SKILL.md)
+[为什么做 relaypass-qoder](#为什么做-relaypass-qoder) · [三阶段工作流](#三阶段六路由协作与门禁架构) · [三剑客与六路由](#三剑客模型池与六路由矩阵) · [实测输出与耗费](#实测输出与遥测数据) · [安装](#安装) · [快速上手](#快速上手) · [常见问题](#常见问题-faq) · [退出码](#退出码与-relayreport) · [Agent Skill](skills/relaypass-qoder/SKILL.md)
 
 </div>
+
+```bash
+pip install git+https://github.com/YOIMIYA66/relaypass-qoder.git
+relaypass-qoder run --cwd /path/to/repo --allow "src/app.py" --allow "tests/test_app.py" \
+  --verify-cmd "python -B -X utf8 -m pytest -q tests/test_app.py" \
+  --brief "修复 parse_config() 的边界异常并补充回归测试。" --pretty
+```
 
 ---
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <strong>严格三剑客模型池 + Fail-Loud 强度核验</strong><br />
-      仅放行 <code>DeepSeek-Flash</code>、<code>GLM-5.4</code>、<code>Qwen4-Max</code>，执行前拦截黑盒档位（<code>Auto</code> / <code>Ultimate</code> / <code>Fast</code>），并在每轮结束后核验 Qoder 原生 transcript 里的 <code>reasoningEffort</code>，杜绝静默降档。
+      <strong>严格三剑客模型池 + 推理强度核验</strong><br />
+      仅放行 <code>DeepSeek-Flash</code>、<code>GLM-5.4</code>、<code>Qwen4-Max</code>，执行前拦截黑盒档位（<code>Auto</code> / <code>Ultimate</code> / <code>Fast</code>），并在每轮结束后核验 Qoder 原生 transcript 里的 <code>reasoningEffort</code>，检出不一致或降档立即 Fail-Loud 报错。
     </td>
     <td width="50%" valign="top">
-      <strong>工具层纯只读跨家复核 + 防自写自审熔断</strong><br />
-      阶段 2 复核仅开放 <code>Read,Glob,Grep</code> 并叠加上下文 SHA-256 零改动门禁；机械保证 <code>actual_reviewer != actual_executor</code>，双重回退撞车时立即熔断（退出码 <code>7</code>）交回总控。
+      <strong>工具受限只读跨家复核 + 防自审熔断</strong><br />
+      阶段 2 复核仅开放 <code>Read,Glob,Grep</code> 并叠加 SHA-256 零改动 git 门禁；按配置策略强制执行 <code>actual_reviewer != actual_executor</code>，双重回退撞车时立即熔断（退出码 <code>7</code>）交回总控。
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
       <strong>v0.7.x 返修与非交付止血包</strong><br />
-      Fix 轮严格过滤非阻塞 <code>P3</code> 建议只修 <code>P0–P2</code>；二审通过 <code>--resume</code> 暖复用只读会话仅审增量 fix diff 并禁止移动球门；漏写尾注一轮廉价补票；支持 <code>reply &lt;run_id&gt;</code> 热续跑 <code>NEED_INPUT</code>。
+      Fix 轮过滤非阻塞 <code>P3</code>/<code>LOW</code>（仅 <code>P3</code>/<code>LOW</code> 建议直接免返修交总控）；二审 <code>--resume</code> 暖复用增量复检；尾注补票每次尝试默认限 <code>1</code> 轮 / <code>90s</code>（瞬时断网允许 1 次恢复重试）；Verify 后自动同步工作区与门禁；支持 <code>reply &lt;run_id&gt;</code> 热续跑 <code>NEED_INPUT</code>。
     </td>
     <td width="50%" valign="top">
       <strong>原生互通 <code>relaypass &gt;= 1.7.1</code> + 6 并发槽</strong><br />
@@ -127,10 +134,10 @@
 
 ## `v0.7.x` 返修与非交付效率包
 
-1. **仅阻塞项返修（过滤 `P3`）** — 自动从复核发现中筛选 `P0`/`P1`/`P2`/`BLOCKER`/`HIGH`/`MEDIUM` 阻塞项喂入 Fix Round，彻底剥离 `P3` 建议防止执行模型浪费轮次大改代码（完整 `findings` 仍保留在 `RelayReport` 供总控参考）。
+1. **仅阻塞项返修 + 仅 `P3`/`LOW` 免返修直交总控** — 解析层内部保留完整 findings（展示截断时优先保全部 `P0`–`P2` 阻塞项），Fix Round 严格过滤 `P3`/`LOW` 咨询建议；若显式 `CHANGES_REQUESTED` 仅含结构化 `P3`/`LOW` 建议，则跳过无效返修轮，保留原裁决与建议交总控分诊。
 2. **暖会话复检（`--resume`）+ 增量 Fix Diff** — 二审复用一审的纯只读原生会话，仅发送纯标准库生成的增量 fix diff（`difflib.unified_diff`）与**反门柱移动规则**（仅允许因未解决的既有阻塞项或本次修复引入的新 `P0`/`P1` 回归打回）；若会话恢复异常，自动同模型冷启动重试一次，不消耗复核回退额度。
-3. **验证命令前置注入 + Fail-Fast 预检** — 自动把 `--verify-cmd` 写入 Stage 1 Prompt 让执行模型先自检再交稿；要求前 1–2 回合先做只读可行性预检避免写完再报 `BLOCKED`；Fix 轮重新声明 `allow`/`deny`/`verify` 边界；`GATE_FAILED` 附带 `error.gate_details.{in_scope_files, out_of_scope_files}` 方便总控秒抢救白名单内成果。
-4. **`## Findings` 作用域解析与一轮廉价尾注补票（`review_clarify`）** — 存在显式 `## Findings` 标题时仅从该节提取缺陷（杜绝核对摘要里的 `P0`/`P1` 编号触发矛盾 `PASS` 误杀）；当复核漏写合法 `REVIEW_VERDICT:` 尾注时沿同一只读会话廉价补票一次，同时仍机械拦截附带真实 `P0`–`P2` 缺陷的矛盾 `PASS`。
+3. **验证命令前置注入 + Verify 后工作区门禁重核** — 自动把 `--verify-cmd` 写入 Stage 1 Prompt，并在每次本地 Verify 完成后（初审前、`--skip-review`、Fix 后）重拍快照重核机械/内容门禁（门禁违规始终优先返回 `GATE_FAILED` 并同时保留 Verify 失败详情），保证 Verify 生成或改写的文件完整同步进 `touched_files`、`changes.patch` 与二审 diff；`GATE_FAILED` 附带 `error.gate_details.{in_scope_files, out_of_scope_files}` 方便秒抢救白名单内改动。
+4. **`## Findings` 作用域解析与按次限额尾注补票（`review_clarify`）** — 存在显式 `## Findings` 标题时仅从该节提取缺陷（杜绝核对摘要里的 `P0`/`P1` 编号触发矛盾 `PASS` 误杀）；漏写合法 `REVIEW_VERDICT:` 尾注时在同一只读会话补票，每次尝试默认限制为 `clarification_max_turns=1` / `clarification_timeout=90s`（瞬时网络故障允许按同预算恢复重试一次），且补票绝不覆盖既有阻塞缺陷。
 5. **热续跑子命令（`relaypass-qoder reply <run_id>`）** — 针对 `NEED_INPUT` 或暂停任务沿原 `native_session_id` 续跑并走完完整复验与跨家复核流水线，累计 credits 自动去重、`round_index` 严格递增不覆盖旧轮产物。
 6. **原生吃上 `relaypass >= 1.7.1` 红利** — 透传 `--block-secrets`、`--max-files-changed`、`--max-diff-lines` 内容门禁（并持久化到 `reply` 续跑），默认并发槽升至 `6`，`DeepSeek-Flash --hard` 自动放宽超时至 `1200s`。
 7. **上游 `relaypass >= 1.7.1` 原生复用** — 删除重复本地实现，直接继承上游行为：
@@ -145,6 +152,40 @@
    - 支持 `--worktree-mode {never,auto,always}` 与 `--protect-default-branch`（默认分支或同目录并发写入时自动隔离，已在独立任务分支/worktree 时零套娃）
    - 扩展 `prune --include-qoder-transcripts` 同步清理 `projects/`（含超龄空壳目录）、孤儿 `logs/sessions/`、超龄 `logs/runs/`、`file-history/` 与 `tmp/`，并在 `auto_prune_qoder_orphans = true` 时随任务自动收口
    - 内置沙箱化纯 CLI 效率工具 `relaypass-qoder ops {read, outline, verify}`（严格工作区路径沙箱 + `--deny` 拦截、Python AST/多语大纲、自动注 `PYTHONPATH=src` 与头尾输出截断，零 MCP 进程开销）
+
+---
+
+## 实测输出与遥测数据
+
+### 脱敏 `RelayReport` JSON 输出示例（`stdout`）
+
+```json
+{
+  "run_id": "qoder-backend_and_debu-20261214_100537Z-3bd39e",
+  "version": "0.7.5",
+  "task_type": "backend_and_debug",
+  "status": "READY_FOR_COORDINATOR",
+  "review_status": "PASS",
+  "first_pass_ok": true,
+  "fix_rounds": 0,
+  "executor": {"model": "DeepSeek-Flash", "effort": "high", "verified_effort": "high", "duration_ms": 127278, "credits": 1.66},
+  "reviewer": {"model": "Qwen4-Max", "effort": "high", "verified_effort": "high", "duration_ms": 103146, "credits": 4.88},
+  "touched_files": ["docs/REMOTE_MCP.md", "relaypass/mcp_repo_tools.py", "tests/test_mcp_repo_tools.py"],
+  "verify": [{"command": "pytest -q tests/test_mcp_repo_tools.py", "passed": true}],
+  "permission_denials_count": 0
+}
+```
+
+### 本机 `v0.7.4` 真实任务 Credits 观测样本（`trial_metrics.jsonl`，`n=4`，`qodercli 1.1.110`）
+
+| 实测任务（`backend_and_debug`） | 执行（`DeepSeek-Flash` · `high`） | 复核（`Qwen4-Max` · `high`） | 总 Credits | 返修轮次 | 结果 |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| 只读仓库 MCP 工具 + 文档 + 21 单测 | `1.66 cr` · `127s` | `4.88 cr` · `103s` | `6.54 cr` | `0` | `READY_FOR_COORDINATOR` (`PASS`) |
+| Streamable HTTP 传输 + 策略 + 28 单测 | `3.69 cr` · `440s` | `4.32 cr` · `92s` | `8.01 cr` | `0` | `READY_FOR_COORDINATOR` (`PASS`) |
+| 异步委派与孤儿自愈 + 28 单测 | `3.36 cr` · `429s` | `6.03 cr` · `121s` | `9.39 cr` | `0` | `READY_FOR_COORDINATOR` (`PASS`) |
+| 恢复脚本修复 + 3 项回归测试 | `3.90 cr` · `227s` | `9.95 cr` · `117s` | `13.84 cr` | `0` | `READY_FOR_COORDINATOR` (`PASS`) |
+
+*注：以上为 `v0.7.4` 小规模观测样本（`n=4`，`backend_and_debug`，未发生回退与返修，总消耗区间 `6.54–13.84 cr`），仅作参考，不代表所有任务类型的预期成功率与成本。*
 
 ---
 
@@ -224,6 +265,9 @@ relaypass-qoder stats --store-format markdown --raw --days 30
 relaypass-qoder prune --keep-last 20 --dry-run --pretty
 ```
 
+> [!NOTE]
+> **默认自动清理说明**：内置配置默认开启 `auto_prune = true`（`prune_keep_last = 20`、`prune_max_age_days = 7`）与 `auto_prune_qoder_orphans = true`，单次任务结束后会自动清理超限的已完成任务目录及已确认的 `~/.qoder` 孤儿 transcript/日志。活跃并发槽、存活 worktree 以及 `need_input`/`blocked` 待处理任务默认受保护（单次跳过可加 `--no-auto-prune`，手动强制清理待处理任务可加 `prune --include-protected-states`）。
+
 ### 联动中立 `relaypass >= 1.7.1` 工具链
 
 `relaypass-qoder` 写入的 `job.json` 与 `events.jsonl` 完全符合 `relaypass schema job`，可直接调用主仓全部监控、报告与回滚命令：
@@ -268,28 +312,49 @@ relaypass doctor --state-dir ~/.config/relaypass-qoder/state --backend qoder --f
 
 ---
 
+---
+
+## 常见问题（FAQ）
+
+- **为什么只支持三个模型？** 模型池刻意冻结在经本机 `qodercli` 实测验证过档位支持、超时可控且能形成跨家独立复核的三款模型（`DeepSeek-Flash`、`GLM-5.4`、`Qwen4-Max`）。
+- **如何自定义超时、并发槽或路由配置？** 将 `relaypass_qoder/profiles/qoder-cn-flagships.toml` 复制到 `~/.config/relaypass-qoder/qoder-cn-flagships.toml`（或设置 `RELAYPASS_QODER_PROFILE`），配置加载器会对类型、档位与白名单做 Fail-Loud 校验。
+- **使用子项目是否必须单独安装主项目 `relaypass`？** 不需要；`pip install` 会自动安装 `relaypass >= 1.7.1`，生成的 `job.json` 与 `events.jsonl` 可直接被 `relaypass` 全套命令消费。
+- **哪些操作会消耗额外 Credits？** `probe`、`routes`、`stats`、`prune` 与 `ops` 均为 0 消耗；仅 `run`/`reply` 中的 Stage 1 执行、Stage 2 跨家复核、最多 1 轮自动 Fix，以及漏写尾注时的尾注补票（每次尝试默认 `1` 轮 / `90s`，瞬时断网允许 1 次恢复重试）会消耗额度。
+- **默认会清理哪些历史数据？** 默认按 `20` 条 / `7` 天清理已完成任务目录，并清理已确认的 `~/.qoder` 孤儿 transcript/日志；活跃槽位、存活 worktree 与 `need_input`/`blocked` 状态默认受保护，传入 `--no-auto-prune` 可关闭。
+- **原地编辑和独立 Worktree 如何选择？** 推荐使用 `--worktree-mode auto --protect-default-branch`：处于 `main`/`master` 或检测到同仓并发写入时自动建独立 worktree，已在任务分支/worktree 时不重复套娃。
+- **模型不可用或超时时会发生什么？** 可恢复错误会自动切换配置好的回退模型（Stage 1 会携带已有改动交棒）；若双重回退将导致自写自审，则触发熔断并立即返回退出码 `7`（`ESCALATED_FALLBACK_CONFLICT`）。
+- **如何只执行修改而跳过复核？** 在允许跳过的路由（`backend_and_debug`、`frontend_and_scripts`、`perf_and_greenfield`）传入 `--skip-review`（或 `--no-review`）；`scientific_core` 与 `security_and_review` 严禁跳过复核。
+
+---
+
 <details>
 <summary>仓库目录结构与本地开发命令</summary>
 
 ```text
 relaypass-qoder/
-├── .github/workflows/ci.yml               # Ruff + wheel 包数据校验 + Ubuntu/Windows Py 3.11-3.13 矩阵
+├── .github/workflows/
+│   ├── ci.yml                             # Ruff、mypy、最低依赖 relaypass==1.7.1、wheel 校验、Ubuntu/Windows Py 3.11-3.13
+│   └── release.yml                        # 基于 CHANGELOG.md 的 Tag 驱动 Draft GitHub Release 工作流
 ├── bin/relaypass-qoder.cmd                # Windows 防遮蔽启动器（-P -X utf8）
 ├── docs/assets/                           # 定制 Logo、自托管 SVG 徽章、Archify 中英双语亮/暗流程图
 ├── relaypass_qoder/
-│   ├── cli.py                             # 纯 UTF-8 JSON CLI（probe / routes / run / reply / stats / prune）
+│   ├── cli.py                             # 纯 UTF-8 JSON CLI（probe / routes / run / reply / stats / prune / ops）
 │   ├── config.py                          # 严格 TOML 配置加载与 Fail-Loud 模型/强度/并发槽校验
-│   ├── prune.py                           # Fail-Closed 任务留存清理器（按数量与天数）
-│   ├── router.py                          # 三阶段六路由编排器、暖会话复检、尾注补票与遥测记录
+│   ├── ops.py                             # 沙箱化纯 CLI 效率工具（read / outline / verify）
+│   ├── prune.py                           # Fail-Closed 任务留存与 ~/.qoder 孤儿清理器（默认保护 need_input/blocked）
+│   ├── router.py                          # 三阶段六路由编排器、暖会话复检、单轮尾注补票与遥测记录
 │   ├── profiles/qoder-cn-flagships.toml   # 冻结三剑客六路由配置（随 wheel 打包）
 │   └── prompts/{executor,reviewer}.md     # 阶段 1 / 2 Prompt 模板（随 wheel 打包）
+├── scripts/release_notes.py               # CHANGELOG.md 发布说明提取与 SemVer 校验脚本
 ├── skills/relaypass-qoder/SKILL.md        # 开箱即用的 Agent Skill
-└── tests/                                 # 基于确定性脚手架适配器的全量单测与 CLI 测试（69 项）
+├── CHANGELOG.md                           # Keep a Changelog 版本变更记录
+└── tests/                                 # 基于确定性脚手架适配器的全量单测与 CLI 测试（136 项）
 ```
 
 ```bash
-pip install -e . pytest ruff build
-ruff check relaypass_qoder tests
+pip install -e . pytest ruff mypy build
+ruff check relaypass_qoder tests scripts
+python -B -X utf8 -m mypy --ignore-missing-imports relaypass_qoder
 python -B -X utf8 -m pytest -q
 ```
 

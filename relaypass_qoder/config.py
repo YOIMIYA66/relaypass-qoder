@@ -53,6 +53,8 @@ class PolicySpec:
     max_fix_rounds: int = 1
     max_executor_fallbacks: int = 1
     max_reviewer_fallbacks: int = 1
+    clarification_max_turns: int = 1
+    clarification_timeout: int = 90
     forbid_self_review: bool = True
     forbid_commit: bool = True
     trial_window_min: int = 10
@@ -169,6 +171,12 @@ def load_profile(profile_path: Path | None = None) -> QoderProfile:
         ),
         max_reviewer_fallbacks=_require_int(
             pol_raw.get("max_reviewer_fallbacks", 1), "policy.max_reviewer_fallbacks", path, minimum=0
+        ),
+        clarification_max_turns=_require_int(
+            pol_raw.get("clarification_max_turns", 1), "policy.clarification_max_turns", path, minimum=1
+        ),
+        clarification_timeout=_require_int(
+            pol_raw.get("clarification_timeout", 90), "policy.clarification_timeout", path, minimum=10
         ),
         forbid_self_review=_require_bool(pol_raw.get("forbid_self_review", True), "policy.forbid_self_review", path),
         forbid_commit=_require_bool(pol_raw.get("forbid_commit", True), "policy.forbid_commit", path),
