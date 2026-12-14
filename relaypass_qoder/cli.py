@@ -33,7 +33,7 @@ from .config import (
     load_profile,
     resolve_max_concurrent,
 )
-from .prune import prune_jobs
+from .prune import prune_jobs, prune_qoder_orphan_transcripts
 from .router import load_trial_stats, reply_task, run_task
 
 STATUS_EXIT_CODES: dict[str, int] = {
@@ -164,6 +164,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
     )
     p_prune.add_argument("--dry-run", action="store_true")
+    p_prune.add_argument(
+        "--include-qoder-transcripts",
+        action="store_true",
+        help="Also prune confirmed orphan project transcript directories under ~/.qoder/projects",
+    )
+    p_prune.add_argument(
+        "--qoder-projects-dir",
+        type=Path,
+        default=None,
+        help="Override the Qoder projects directory (default: $QODER_CONFIG_DIR/projects or ~/.qoder/projects)",
+    )
     p_prune.add_argument("--pretty", action="store_true")
 
     # run
@@ -236,6 +247,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument("--max-output-tokens", type=_positive_int, default=None, help="Optional qodercli --max-output-tokens (>= 1)")
     p_run.add_argument("--max-model-request-retries", type=_non_negative_int, default=None, help="Optional qodercli --max-model-request-retries (>= 0)")
+    p_run.add_argument("--max-turns", type=_positive_int, default=None, help="Override the per-model turn budget brake (>= 1)")
     p_run.add_argument("--binary", default=None, help="Explicit qodercli binary path")
     p_run.add_argument("--run-id", default=None, help="Optional custom run ID")
     p_run.add_argument(
@@ -286,6 +298,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_reply.add_argument("--max-output-tokens", type=_positive_int, default=None, help="Optional qodercli --max-output-tokens (>= 1)")
     p_reply.add_argument("--max-model-request-retries", type=_non_negative_int, default=None, help="Optional qodercli --max-model-request-retries (>= 0)")
+    p_reply.add_argument("--max-turns", type=_positive_int, default=None, help="Override the per-model turn budget brake (>= 1)")
     p_reply.add_argument("--binary", default=None, help="Explicit qodercli binary path")
     p_reply.add_argument(
         "--stream-events",
@@ -324,6 +337,7 @@ def main(argv: list[str] | None = None) -> int:
                         "supported_efforts": list(spec.supported_efforts),
                         "timeout": spec.timeout,
                         "hard_timeout": spec.hard_timeout,
+                        "max_turns": spec.max_turns,
                     }
                     for m, spec in profile.models.items()
                 },
@@ -357,6 +371,7 @@ def main(argv: list[str] | None = None) -> int:
                         "supported_efforts": list(s.supported_efforts),
                         "timeout": s.timeout,
                         "hard_timeout": s.hard_timeout,
+                        "max_turns": s.max_turns,
                     }
                     for m, s in profile.models.items()
                 },
@@ -412,8 +427,15 @@ def main(argv: list[str] | None = None) -> int:
                 max_age_days=max_age_days,
                 dry_run=bool(args.dry_run),
             )
+            if args.include_qoder_transcripts:
+                result["qoder_transcripts"] = prune_qoder_orphan_transcripts(
+                    args.qoder_projects_dir,
+                    state_dir=args.state_dir or default_state_dir(),
+                    dry_run=bool(args.dry_run),
+                )
             _emit(result, pretty=pretty)
-            return 1 if result["errors"] else 0
+            transcript_errors = bool((result.get("qoder_transcripts") or {}).get("errors"))
+            return 1 if result["errors"] or transcript_errors else 0
 
         if args.command == "run":
             brief = _read_brief(args.brief, args.brief_file)
@@ -444,6 +466,7 @@ def main(argv: list[str] | None = None) -> int:
                 verify_timeout=args.verify_timeout,
                 max_output_tokens=args.max_output_tokens,
                 max_model_request_retries=args.max_model_request_retries,
+                max_turns_override=args.max_turns,
                 binary=args.binary,
                 quiet=bool(args.quiet or args.stream_events),
                 run_id=args.run_id,
@@ -467,6 +490,7 @@ def main(argv: list[str] | None = None) -> int:
                 verify_timeout=args.verify_timeout,
                 max_output_tokens=args.max_output_tokens,
                 max_model_request_retries=args.max_model_request_retries,
+                max_turns_override=args.max_turns,
                 binary=args.binary,
                 quiet=bool(args.quiet or args.stream_events),
                 on_event=make_stderr_event_callback() if args.stream_events else None,
