@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 Each released section uses `## [X.Y.Z] - YYYY-MM-DD — <Short Theme>` with a `### Highlights` subsection. `.github/workflows/release.yml` extracts the title (`vX.Y.Z — <Short Theme>`) and promotes `### ` headings to `## ` automatically when generating GitHub Release notes.
 
+## [0.7.5] - 2026-12-14 — Findings Preservation, Post-Verify Gate Sync & Lifecycle Pruning
+
+### Highlights
+- **Untruncated Internal Findings & Blocking-Priority Display Cap**: `_parse_qoder_review()` now retains all extracted findings internally (removing the premature `[:20]` slice that could drop a tail `P0`/`P1`/`P2` finding during trailer clarification or fix-feedback generation). Clarification merges original and clarification findings without allowing clarification output to overwrite prior blocking defects, and `_cap_display_findings()` prioritizes all blocking findings first when capping `RelayReport.findings`.
+- **Post-Verify Workspace Snapshot & Mechanical Gate Sync**: Re-captures the workspace snapshot and re-evaluates the mechanical/content gate after every local `--verify-cmd` run (pre-review, `--skip-review`, and post-fix). Files created, modified, or reverted by verify commands are now synced into `touched_files`, `diff_stat`, `changes.patch`, Stage 2 review diffs, and Warm Re-Review incremental fix diffs, and out-of-scope verify writes fail closed with `GATE_FAILED`.
+- **Lifecycle-Aware Retention Pruning**: `prune_jobs()` now protects `need_input` and `blocked` jobs (plus recently touched `<600s` `running` jobs) from count/age pruning by default via `skipped["protected_state"]`, while continuing to prune completed `ready_for_final_review` jobs and stale dead `running` orphans. Added `--include-protected-states` on `relaypass-qoder prune` for explicit manual cleanup.
+- **Deterministic One-Turn Clarification Cap**: Enforces `clarification_max_turns = 1` and `clarification_timeout = 90` (configurable under `[policy]` and exposed by `routes`) on `review_clarify` rounds instead of inheriting the full reviewer turn budget (`45`) and timeout (`480s`).
+- **Skip Auto-Fix on Advisory-Only (`P3`) `CHANGES_REQUESTED`**: When an edit-route reviewer emits an explicit `CHANGES_REQUESTED` verdict containing only structured non-blocking (`P3`/`LOW`/`INFO`) findings, `run_task()` skips the wasted fix round and hands the preserved `CHANGES_REQUESTED` verdict and advisories directly to the Coordinator for triage.
+- **Minimum Dependency CI & Documentation Polish**: Added a dedicated `min-deps` CI job verifying `mypy` and the full test suite against `relaypass==1.7.1`, and streamlined the English/Chinese READMEs with sanitized real-world telemetry and an FAQ.
+
 ## [0.7.4] - 2026-12-14 — Findings-Section Review Parsing & Prompt Tightening
 
 ### Highlights

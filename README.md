@@ -4,9 +4,9 @@
 
 # relaypass-qoder
 
-**Opinionated Qoder CLI Three-Model (`DeepSeek-Flash`, `GLM-5.4`, `Qwen4-Max`) Six-Route Companion Extension for Neutral [`relaypass`](https://github.com/YOIMIYA66/relaypass).**
+**Route Qoder CLI coding tasks across three models (`DeepSeek-Flash`, `GLM-5.4`, `Qwen4-Max`) with independent cross-review, automatic fallback, and verified reasoning effort.**
 
-Route coding, audit, research, frontend, and scientific tasks across three empirically verified Qoder models with **fail-loud transcript reasoning-effort verification**, **tool-level read-only cross-review**, **anti-self-review circuit breaking**, **warm `--resume` re-review**, **`--block-secrets` content gates**, and **6 concurrent slots**—while keeping upstream `relaypass` 100% vendor-neutral.
+Built as an opinionated companion extension on top of strictly neutral [`relaypass`](https://github.com/YOIMIYA66/relaypass).
 
 <p>
   <a href="https://github.com/YOIMIYA66/relaypass-qoder/actions/workflows/ci.yml"><img src="https://github.com/YOIMIYA66/relaypass-qoder/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
@@ -19,27 +19,34 @@ Route coding, audit, research, frontend, and scientific tasks across three empir
 
 **English** · [简体中文](README.zh-CN.md)
 
-[Why relaypass-qoder](#why-relaypass-qoder) · [Workflow](#three-stage-six-route-workflow) · [Models & Routes](#three-model-pool--six-route-matrix) · [v0.7.x Efficiency](#v07x-rework--non-delivery-efficiency-pack) · [Install](#installation) · [Quickstart](#quickstart) · [Exit Codes](#exit-codes) · [Agent Skill](skills/relaypass-qoder/SKILL.md)
+[Why relaypass-qoder](#why-relaypass-qoder) · [Workflow](#three-stage-six-route-workflow) · [Models & Routes](#three-model-pool--six-route-matrix) · [Real-World Output](#real-world-output--telemetry) · [Install](#installation) · [Quickstart](#quickstart) · [FAQ](#faq) · [Exit Codes](#exit-codes) · [Agent Skill](skills/relaypass-qoder/SKILL.md)
 
 </div>
+
+```bash
+pip install git+https://github.com/YOIMIYA66/relaypass-qoder.git
+relaypass-qoder run --cwd /path/to/repo --allow "src/app.py" --allow "tests/test_app.py" \
+  --verify-cmd "python -B -X utf8 -m pytest -q tests/test_app.py" \
+  --brief "Fix edge-case handling in parse_config() and add regression tests." --pretty
+```
 
 ---
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <strong>Strict Three-Model Pool &amp; Fail-Loud Effort</strong><br />
-      Allows only <code>DeepSeek-Flash</code>, <code>GLM-5.4</code>, and <code>Qwen4-Max</code>; rejects opaque tier aliases (<code>Auto</code>, <code>Ultimate</code>, <code>Fast</code>) pre-flight and verifies <code>reasoningEffort</code> in Qoder's native transcript after every round (zero silent downgrades).
+      <strong>Strict Three-Model Pool &amp; Verified Effort</strong><br />
+      Allows only <code>DeepSeek-Flash</code>, <code>GLM-5.4</code>, and <code>Qwen4-Max</code>; rejects opaque tier aliases (<code>Auto</code>, <code>Ultimate</code>, <code>Fast</code>) pre-flight and checks <code>reasoningEffort</code> in Qoder's native transcript after every round (detects and fails loud on effort mismatches).
     </td>
     <td width="50%" valign="top">
-      <strong>True Read-Only Cross-Review &amp; Anti-Self-Review</strong><br />
-      Stage 2 reviewers run with <code>Read,Glob,Grep</code> only plus a post-round SHA-256 zero-diff git gate. Guarantees <code>actual_reviewer != actual_executor</code> and trips an immediate circuit breaker (exit <code>7</code>) on double-fallback conflicts.
+      <strong>Tool-Restricted Read-Only Cross-Review</strong><br />
+      Stage 2 reviewers run with <code>Read,Glob,Grep</code> only plus a post-round SHA-256 zero-diff git gate. Enforces <code>actual_reviewer != actual_executor</code> under the configured policy and trips an immediate circuit breaker (exit <code>7</code>) on double-fallback conflicts.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
       <strong>v0.7.x Rework &amp; Non-Delivery Efficiency Pack</strong><br />
-      Strips advisory <code>P3</code> notes out of fix rounds, warms Stage 2 re-review via <code>--resume</code> with an incremental fix diff and anti-goalpost-shifting rules, recovers missing trailers in one cheap turn, and resumes <code>NEED_INPUT</code> jobs via <code>reply &lt;run_id&gt;</code>.
+      Filters <code>P3</code> advisories out of fix rounds (and skips auto-fix on <code>P3</code>-only reviews), warms Stage 2 re-review via <code>--resume</code> with an incremental fix diff, caps trailer clarification to <code>1</code> turn / <code>90s</code>, syncs post-verify workspace changes, and resumes <code>NEED_INPUT</code> jobs via <code>reply &lt;run_id&gt;</code>.
     </td>
     <td width="50%" valign="top">
       <strong>Native <code>relaypass &gt;= 1.7.1</code> Interop &amp; 6 Slots</strong><br />
@@ -87,7 +94,7 @@ Route coding, audit, research, frontend, and scientific tasks across three empir
 
 | Model | Role | Default Effort | `--hard` Effort | Supported Efforts | Timeout / `max_turns` | Notes |
 | :--- | :--- | :---: | :---: | :--- | :---: | :--- |
-| **`DeepSeek-Flash`** | Daily primary executor | `high` | `max` | `["high", "max"]` | `900s` (`1200s` `--hard`) / `95` | Best daily value; default `high` + `400K` context window handles 90% of scoped tasks without mid-run auto-compact; use `--hard` for complex state machines/bugs |
+| **`DeepSeek-Flash`** | Daily primary executor | `high` | `max` | `["high", "max"]` | `900s` (`1200s` `--hard`) / `95` | Low-cost daily default; `high` + `400K` context window handles routine scoped changes without mid-run auto-compact; use `--hard` for complex state machines/bugs |
 | **`GLM-5.4`** | Heavy refactor, greenfield, audit & scientific core | `high` | `high` *(locked)* | `["high"]` | `1200s` / `95` | Strictly locked to `high` (default `200K` context) to prevent marathon-thinking stalls; `max_turns=95` protects deep refactors |
 | **`Qwen4-Max`** | Primary read-only reviewer & spec explorer | `high` | `xhigh` | `["high", "xhigh"]` | `480s` / `45` | Fast, disciplined read-only cross-family review with `400K` context window (`--reviewer-hard` promotes to `xhigh`) |
 
@@ -127,10 +134,10 @@ Does the task modify repository files?
 
 ## `v0.7.x` Rework & Non-Delivery Efficiency Pack
 
-1. **Blocking-Only Fix Feedback** — Filters `Fix Round` prompts strictly to `P0`/`P1`/`P2`/`BLOCKER`/`HIGH`/`MEDIUM` findings and strips non-blocking `P3` advisories so executors stop burning turns refactoring optional nitpicks (full findings remain preserved in `RelayReport`).
+1. **Blocking-Only Fix Feedback & `P3`-Only Triage** — Retains all findings internally (prioritizing `P0`–`P2` ahead of `P3` when capping `RelayReport.findings`), filters `Fix Round` prompts strictly to `P0`/`P1`/`P2`/`BLOCKER`/`HIGH`/`MEDIUM` defects, and skips auto-fix entirely on explicit `P3`-only `CHANGES_REQUESTED` reviews so the Coordinator can triage advisories directly.
 2. **Warm Stage 2 Re-Review (`--resume`) + Incremental Fix Diff** — Resumes the Stage 2 reviewer's read-only native session with only the pure-stdlib incremental fix diff (`difflib.unified_diff`) and an explicit **anti-goalpost-shifting** rule (re-review may only reject unresolved prior blocking items or new `P0`/`P1` regressions). Automatically degrades once to a cold review on session errors without consuming reviewer fallback.
-3. **Pre-Injected `--verify-cmd` & Fail-Fast Preflight** — Injects `--verify-cmd` into Stage 1 prompts, instructs executors to verify `--allow` coverage and spec clarity before editing, restates scope boundaries in fix rounds, and reports `error.gate_details.{in_scope_files, out_of_scope_files}` on `GATE_FAILED`.
-4. **Findings-Scoped Review Parsing & One-Turn Trailer Clarification (`review_clarify`)** — Scopes finding extraction to explicit `## Findings` sections when present (eliminating false-positive contradictory `PASS` overrides from upper verification checklists), and runs one cheap read-only clarification turn on the same session when a reviewer omits a valid `REVIEW_VERDICT:` trailer while still mechanically blocking real `P0`–`P2` contradictory `PASS` verdicts.
+3. **Pre-Injected `--verify-cmd`, Post-Verify Gate Sync & Fail-Fast Preflight** — Injects `--verify-cmd` into Stage 1 prompts, re-snapshots and re-evaluates the mechanical/content gate after every local verify run (pre-review, `--skip-review`, and post-fix) so verify-generated or modified files stay synced in `touched_files`, `changes.patch`, and review diffs, and reports `error.gate_details.{in_scope_files, out_of_scope_files}` on `GATE_FAILED`.
+4. **Findings-Scoped Review Parsing & Bounded One-Turn Trailer Clarification (`review_clarify`)** — Scopes finding extraction to explicit `## Findings` sections when present (eliminating false-positive contradictory `PASS` overrides from upper verification checklists), and enforces `clarification_max_turns = 1` / `clarification_timeout = 90s` on the same session when a reviewer omits a valid `REVIEW_VERDICT:` trailer while preserving all prior blocking `P0`–`P2` defects.
 5. **Warm Session Resume (`relaypass-qoder reply <run_id>`)** — Continues `NEED_INPUT` / paused jobs in their recorded native session with cumulative credit deduplication and strictly incrementing `round_index` artifacts.
 6. **`relaypass >= 1.7.1` Content Gates & 6 Slots** — Exposes `--block-secrets`, `--max-files-changed`, and `--max-diff-lines` (persisted across `reply`), raises default `max_concurrent` to `6`, and auto-widens `DeepSeek-Flash --hard` timeout to `1200s`.
 7. **Native `relaypass >= 1.7.1` Upstream Reuse** — Removes duplicated local implementations and inherits upstream behavior directly:
@@ -145,6 +152,38 @@ Does the task modify repository files?
    - Smart `--worktree-mode {never,auto,always}` and `--protect-default-branch` (isolates default branch & peer writers without double-nesting pre-created task worktrees)
    - Full `~/.qoder` orphan & log pruning (`prune --include-qoder-transcripts` covers `projects/` including stale empty dirs, orphan `logs/sessions/`, stale `logs/runs/`, `file-history/`, and `tmp/`, with `auto_prune_qoder_orphans = true`)
    - Sandboxed pure-CLI `relaypass-qoder ops {read, outline, verify}` toolkit (workspace path jail, `--deny` enforcement, Python AST + regex outline, auto `PYTHONPATH=src` & bounded output truncation — zero MCP daemon overhead)
+
+---
+
+## Real-World Output & Telemetry
+
+### Sample Sanitized `RelayReport` (`stdout`)
+
+```json
+{
+  "run_id": "qoder-backend_and_debu-20261214_100537Z-3bd39e",
+  "version": "0.7.5",
+  "task_type": "backend_and_debug",
+  "status": "READY_FOR_COORDINATOR",
+  "review_status": "PASS",
+  "first_pass_ok": true,
+  "fix_rounds": 0,
+  "executor": {"model": "DeepSeek-Flash", "effort": "high", "verified_effort": "high", "duration_ms": 127278, "credits": 1.66},
+  "reviewer": {"model": "Qwen4-Max", "effort": "high", "verified_effort": "high", "duration_ms": 103146, "credits": 4.88},
+  "touched_files": ["docs/REMOTE_MCP.md", "relaypass/mcp_repo_tools.py", "tests/test_mcp_repo_tools.py"],
+  "verify": [{"command": "pytest -q tests/test_mcp_repo_tools.py", "passed": true}],
+  "permission_denials_count": 0
+}
+```
+
+### Observed `v0.7.4` Trial Runs (`trial_metrics.jsonl`, local `qodercli 1.1.110`)
+
+| Sample Run (`backend_and_debug`) | Executor (`DeepSeek-Flash`, `high`) | Reviewer (`Qwen4-Max`, `high`) | Total Credits | Fix Rounds | Result |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| Scoped MCP tools + docs + 21 tests | `1.66 cr` · `127s` | `4.88 cr` · `103s` | `6.54 cr` | `0` | `READY_FOR_COORDINATOR` (`PASS`) |
+| HTTP transport + policy + 28 tests | `3.69 cr` · `440s` | `4.32 cr` · `92s` | `8.01 cr` | `0` | `READY_FOR_COORDINATOR` (`PASS`) |
+| Async reconcile manager + 28 tests | `3.36 cr` · `429s` | `6.03 cr` · `121s` | `9.39 cr` | `0` | `READY_FOR_COORDINATOR` (`PASS`) |
+| Recovery scripts + 3 PS regression tests | `3.90 cr` · `227s` | `9.95 cr` · `117s` | `13.84 cr` | `0` | `READY_FOR_COORDINATOR` (`PASS`) |
 
 ---
 
@@ -224,6 +263,9 @@ relaypass-qoder stats --store-format markdown --raw --days 30
 relaypass-qoder prune --keep-last 20 --dry-run --pretty
 ```
 
+> [!NOTE]
+> **Default post-run pruning**: By default (`auto_prune = true`, `prune_keep_last = 20`, `prune_max_age_days = 7`, `auto_prune_qoder_orphans = true` in the bundled profile), completed job directories beyond the retention window and confirmed orphan `~/.qoder` transcripts/logs are pruned after each run. Active slots, live worktrees, and `need_input`/`blocked` jobs are protected by default (pass `--no-auto-prune` to disable post-run pruning, or `prune --include-protected-states` for manual force cleanup).
+
 ### Companion `relaypass >= 1.7.1` Commands
 
 Because `relaypass-qoder` writes schema-valid `job.json` and `events.jsonl` into `~/.config/relaypass-qoder/state`, all neutral `relaypass` inspection and recovery commands work directly against it:
@@ -268,28 +310,49 @@ relaypass doctor --state-dir ~/.config/relaypass-qoder/state --backend qoder --f
 
 ---
 
+---
+
+## FAQ
+
+- **Why only three models?** The pool is intentionally frozen to models empirically verified on local `qodercli` (`DeepSeek-Flash`, `GLM-5.4`, `Qwen4-Max`) with known reasoning-effort support, predictable timeouts, and cross-family review separation.
+- **How do I customize timeouts, limits, or routes?** Copy `relaypass_qoder/profiles/qoder-cn-flagships.toml` to `~/.config/relaypass-qoder/qoder-cn-flagships.toml` (or set `RELAYPASS_QODER_PROFILE`). The profile loader validates types, efforts, and allowlisted models fail-loud.
+- **Do I need to install `relaypass` separately?** No — `pip install` automatically installs `relaypass >= 1.7.1`, and `relaypass-qoder` writes standard `job.json` / `events.jsonl` files compatible with `relaypass` CLI commands.
+- **Which steps spend Qoder credits?** `probe`, `routes`, `stats`, `prune`, and `ops` spend `0` credits. `run` and `reply` spend credits on Stage 1 execution, Stage 2 independent review, optional fix round (max `1`), and bounded `1`-turn trailer clarification if the reviewer omits a verdict trailer.
+- **What does auto-prune delete vs protect?** It prunes completed jobs beyond `keep_last = 20` or `max_age_days = 7` (plus orphan `~/.qoder` transcripts/logs when `auto_prune_qoder_orphans = true`). It protects active slots, live worktrees, and `need_input`/`blocked` jobs by default.
+- **In-place edits vs git worktrees?** Use `--worktree-mode auto --protect-default-branch` to automatically isolate edits when on `main`/`master` or when peer workers share the same repo, without double-nesting pre-created task worktrees.
+- **What happens if a model is unavailable or times out?** Recoverable errors trigger automatic fallback (preserving partial edits on Stage 1); if double fallback would cause self-review, the circuit breaker stops immediately with exit code `7` (`ESCALATED_FALLBACK_CONFLICT`).
+- **How do I skip Stage 2 review?** Pass `--skip-review` (or `--no-review`) on routes where `allow_skip_review = true` (`backend_and_debug`, `frontend_and_scripts`, `perf_and_greenfield`). `scientific_core` and `security_and_review` forbid skipping review.
+
+---
+
 <details>
 <summary>Repository Layout &amp; Development Commands</summary>
 
 ```text
 relaypass-qoder/
-├── .github/workflows/ci.yml               # Ruff + wheel data verification + Ubuntu/Windows Py 3.11-3.13 matrix
+├── .github/workflows/
+│   ├── ci.yml                             # Ruff, mypy, min-deps (relaypass==1.7.1), wheel check, Ubuntu/Windows Py 3.11-3.13
+│   └── release.yml                        # Tag-driven Draft GitHub Release workflow backed by CHANGELOG.md
 ├── bin/relaypass-qoder.cmd                # Windows isolated launcher (-P -X utf8)
 ├── docs/assets/                           # Logo, self-hosted SVG badges, and Archify EN/ZH dark/light workflow SVGs
 ├── relaypass_qoder/
-│   ├── cli.py                             # Pure UTF-8 JSON CLI (probe, routes, run, reply, stats, prune)
+│   ├── cli.py                             # Pure UTF-8 JSON CLI (probe, routes, run, reply, stats, prune, ops)
 │   ├── config.py                          # Strict TOML profile loader & fail-loud model/effort/slot validator
-│   ├── prune.py                           # Fail-closed retention pruner (count & age)
+│   ├── ops.py                             # Sandboxed pure-CLI workspace helpers (read, outline, verify)
+│   ├── prune.py                           # Fail-closed retention & ~/.qoder orphan pruner (protects need_input/blocked)
 │   ├── router.py                          # 3-stage 6-route orchestrator, warm re-review, trailer clarify & telemetry
 │   ├── profiles/qoder-cn-flagships.toml   # Frozen Three-Model Six-Route profile (bundled in wheel)
 │   └── prompts/{executor,reviewer}.md     # Stage 1 & Stage 2 prompt templates (bundled in wheel)
+├── scripts/release_notes.py               # CHANGELOG.md release-note extractor & SemVer guard
 ├── skills/relaypass-qoder/SKILL.md        # Ready-to-register Agent Skill
-└── tests/                                 # Deterministic scripted-adapter unit & CLI test suite (69 tests)
+├── CHANGELOG.md                           # Keep a Changelog release history
+└── tests/                                 # Deterministic scripted-adapter unit & CLI test suite (131 tests)
 ```
 
 ```bash
-pip install -e . pytest ruff build
-ruff check relaypass_qoder tests
+pip install -e . pytest ruff mypy build
+ruff check relaypass_qoder tests scripts
+python -B -X utf8 -m mypy --ignore-missing-imports relaypass_qoder
 python -B -X utf8 -m pytest -q
 ```
 

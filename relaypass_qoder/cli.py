@@ -166,6 +166,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_prune.add_argument("--dry-run", action="store_true")
     p_prune.add_argument(
+        "--include-protected-states",
+        action="store_true",
+        help="Also allow pruning need_input/blocked jobs that are otherwise protected by default",
+    )
+    p_prune.add_argument(
         "--include-qoder-transcripts",
         action="store_true",
         help="Also prune confirmed orphan project transcript directories under ~/.qoder/projects",
@@ -426,6 +431,8 @@ def main(argv: list[str] | None = None) -> int:
                     "max_fix_rounds": profile.policy.max_fix_rounds,
                     "max_executor_fallbacks": profile.policy.max_executor_fallbacks,
                     "max_reviewer_fallbacks": profile.policy.max_reviewer_fallbacks,
+                    "clarification_max_turns": profile.policy.clarification_max_turns,
+                    "clarification_timeout": profile.policy.clarification_timeout,
                     "forbid_self_review": profile.policy.forbid_self_review,
                     "auto_prune": profile.policy.auto_prune,
                     "prune_keep_last": profile.policy.prune_keep_last,
@@ -492,11 +499,16 @@ def main(argv: list[str] | None = None) -> int:
                 profile = load_profile(args.profile_file)
                 keep_last = profile.policy.prune_keep_last
                 max_age_days = profile.policy.prune_max_age_days
+            prune_kwargs: dict[str, Any] = {
+                "keep_last": keep_last,
+                "max_age_days": max_age_days,
+                "dry_run": bool(args.dry_run),
+            }
+            if args.include_protected_states:
+                prune_kwargs["protect_states"] = ()
             result = prune_jobs(
                 args.state_dir or default_state_dir(),
-                keep_last=keep_last,
-                max_age_days=max_age_days,
-                dry_run=bool(args.dry_run),
+                **prune_kwargs,
             )
             if args.include_qoder_transcripts:
                 qoder_dir = args.qoder_config_dir

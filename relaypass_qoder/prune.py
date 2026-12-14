@@ -15,6 +15,9 @@ from typing import Any
 
 from relaypass.core import RelayError
 
+DEFAULT_PROTECTED_STATES: frozenset[str] = frozenset({"need_input", "blocked"})
+_RECENT_GRACE_SECONDS = 600.0
+
 
 def _directory_size(path: Path) -> int:
     total = 0
@@ -56,9 +59,10 @@ def prune_jobs(
     max_age_days: float | None = 7,
     dry_run: bool = False,
     exclude_run_ids: Iterable[str] = (),
+    protect_states: Iterable[str] | None = DEFAULT_PROTECTED_STATES,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Prune job directories by count or age without deleting active work."""
+    """Prune job directories by count or age without deleting active or waiting work."""
     if keep_last is not None and (
         isinstance(keep_last, bool) or not isinstance(keep_last, int) or keep_last < 0
     ):
@@ -77,6 +81,7 @@ def prune_jobs(
         "active": [],
         "excluded": [],
         "live_worktree": [],
+        "protected_state": [],
         "recent_unreadable": [],
         "symlink": [],
     }
@@ -112,6 +117,11 @@ def prune_jobs(
             ) from exc
 
     excluded = set(exclude_run_ids)
+    protected_state_set = (
+        {str(s).strip().lower() for s in protect_states if str(s).strip()}
+        if protect_states is not None
+        else set()
+    )
     now_ts = time.time() if now is None else float(now)
     eligible: list[tuple[float, str, Path]] = []
     for child in sorted(jobs_dir.iterdir(), key=lambda path: path.name):
@@ -143,11 +153,22 @@ def prune_jobs(
                     ):
                         skipped["live_worktree"].append(child.name)
                         continue
+                    job_state = str(job_data.get("state") or "").strip().lower()
+                    if job_state in protected_state_set:
+                        skipped["protected_state"].append(child.name)
+                        continue
+                    if (
+                        job_state == "running"
+                        and protected_state_set
+                        and now_ts - _job_timestamp(child) < _RECENT_GRACE_SECONDS
+                    ):
+                        skipped["protected_state"].append(child.name)
+                        continue
                 else:
                     unreadable = True
         except (OSError, UnicodeError, ValueError):
             unreadable = True
-        if unreadable and now_ts - child.stat(follow_symlinks=False).st_mtime < 600:
+        if unreadable and now_ts - child.stat(follow_symlinks=False).st_mtime < _RECENT_GRACE_SECONDS:
             skipped["recent_unreadable"].append(child.name)
             continue
         eligible.append((_job_timestamp(child), child.name, child))

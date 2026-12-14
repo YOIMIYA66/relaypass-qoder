@@ -844,3 +844,49 @@ def test_prune_qoder_orphan_logs_prunes_orphan_tmp_project_slugs_without_waiting
     assert "tmp/D--live-repo" in result["skipped"]["live"]
     assert "tmp/D--just-finished-wt" in result["skipped"]["recent"]
     assert "tmp/telemetry" in result["skipped"]["recent"]
+
+
+def test_protected_need_input_and_blocked_jobs_survive_age_and_count_pruning(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    state = tmp_path / "state"
+    waiting = _make_job(state, "waiting-need-input", NOW - 8 * DAY, job={"state": "need_input"})
+    blocked = _make_job(state, "waiting-blocked", NOW - 8 * DAY, job={"state": "blocked"})
+    fresh_running = _make_job(state, "fresh-running", NOW - 100, job={"state": "running"})
+    stale_running = _make_job(state, "stale-running-orphan", NOW - 8 * DAY, job={"state": "running"})
+    completed = _make_job(state, "completed-review", NOW - 8 * DAY, job={"state": "ready_for_final_review"})
+
+    preview = prune_jobs(state, keep_last=0, max_age_days=7, dry_run=True, now=NOW)
+    assert sorted(preview["pruned_run_ids"]) == ["completed-review", "stale-running-orphan"]
+    assert preview["skipped"]["protected_state"] == [
+        "fresh-running",
+        "waiting-blocked",
+        "waiting-need-input",
+    ]
+
+    actual = prune_jobs(state, keep_last=0, max_age_days=7, now=NOW)
+    assert sorted(actual["pruned_run_ids"]) == ["completed-review", "stale-running-orphan"]
+    assert waiting.is_dir()
+    assert blocked.is_dir()
+    assert fresh_running.is_dir()
+    assert not stale_running.exists()
+    assert not completed.exists()
+
+    # Explicit CLI opt-in allows pruning protected states when requested.
+    rc = cli_main([
+        "prune",
+        "--state-dir",
+        str(state),
+        "--keep-last",
+        "0",
+        "--include-protected-states",
+    ])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert sorted(payload["pruned_run_ids"]) == [
+        "fresh-running",
+        "waiting-blocked",
+        "waiting-need-input",
+    ]
+    assert not waiting.exists()
+    assert not blocked.exists()
