@@ -14,6 +14,7 @@ from pathlib import Path
 from relaypass.store import JobStore
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+INSTALLED_SMOKE = os.environ.get("RELAYPASS_QODER_WHEEL_SMOKE") == "1"
 
 _BUGGY_APP = "def add(a, b):\n    return a - b\n"
 _FIXED_APP = "def add(a, b):\n    return a + b\n"
@@ -181,8 +182,11 @@ def _update_shim_config(wrapper: Path, **updates: object) -> None:
 
 def _child_env(qoder_config_dir: Path) -> dict[str, str]:
     env = dict(os.environ)
-    existing = env.get("PYTHONPATH")
-    env["PYTHONPATH"] = str(PROJECT_ROOT) + (os.pathsep + existing if existing else "")
+    if INSTALLED_SMOKE:
+        env.pop("PYTHONPATH", None)
+    else:
+        existing = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = str(PROJECT_ROOT) + (os.pathsep + existing if existing else "")
     env["QODER_CONFIG_DIR"] = str(qoder_config_dir)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
@@ -192,11 +196,18 @@ def _run_cli(
     args: list[object],
     *,
     env: dict[str, str],
-    cwd: Path = PROJECT_ROOT,
+    cwd: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    if INSTALLED_SMOKE:
+        name = "relaypass-qoder.exe" if os.name == "nt" else "relaypass-qoder"
+        entry = Path(sys.executable).with_name(name)
+        assert entry.is_file(), f"Missing installed console script: {entry}"
+        command = [str(entry)]
+    else:
+        command = [sys.executable, "-m", "relaypass_qoder.cli"]
     return subprocess.run(
-        [sys.executable, "-m", "relaypass_qoder.cli", *[str(arg) for arg in args]],
-        cwd=str(cwd),
+        [*command, *map(str, args)],
+        cwd=cwd or (Path.cwd() if INSTALLED_SMOKE else PROJECT_ROOT),
         env=env,
         capture_output=True,
         text=True,
@@ -216,6 +227,25 @@ def _fix_verify_cmd() -> str:
         f'"{sys.executable}" -c "import sys; sys.path.insert(0, \'src\'); '
         'import app; assert app.add(2, 3) == 5"'
     )
+
+
+def test_cli_version_routes_and_packaged_prompts(tmp_path: Path):
+    import relaypass_qoder
+    from relaypass_qoder.router import _load_prompt_template
+
+    if INSTALLED_SMOKE:
+        assert not Path(relaypass_qoder.__file__).resolve().is_relative_to(PROJECT_ROOT)
+    env = _child_env(tmp_path / "qoder-home")
+    version = _run_cli(["--version"], env=env)
+    assert version.returncode == 0, version.stderr
+    assert f"relaypass-qoder {relaypass_qoder.__version__}" in version.stdout
+    routes = _run_cli(["routes"], env=env)
+    assert routes.returncode == 0, routes.stderr
+    payload = json.loads(routes.stdout)
+    assert payload["policy"]["max_concurrent"] == 6
+    assert "DeepSeek-Flash" in payload["models"]
+    assert "RELAY_STATUS" in _load_prompt_template("executor.md")
+    assert "REVIEW_VERDICT" in _load_prompt_template("reviewer.md")
 
 
 def test_cli_smoke_run_verify_review_stats_and_prune_end_to_end(tmp_path: Path):
@@ -264,7 +294,9 @@ def test_cli_smoke_run_verify_review_stats_and_prune_end_to_end(tmp_path: Path):
     job_path = store.job_file(run_id)
     assert job_path.is_file()
     assert json.loads(job_path.read_text(encoding="utf-8"))["state"] == "ready_for_final_review"
+    assert Path(report["cwd"]).resolve() == repo.resolve()
     run_dir = Path(report["artifacts"]["run_dir"])
+    assert run_dir.resolve() == job_path.parent.resolve()
     assert Path(report["patch_path"]).resolve().is_file()
     assert (run_dir / "changes.patch").is_file()
     assert (run_dir / "relay_report.json").is_file()

@@ -354,7 +354,7 @@ relaypass-qoder/
 ├── scripts/release_notes.py               # CHANGELOG.md release-note extractor & SemVer guard
 ├── skills/relaypass-qoder/SKILL.md        # Ready-to-register Agent Skill
 ├── CHANGELOG.md                           # Keep a Changelog release history
-└── tests/                                 # Deterministic scripted-adapter & real subprocess CLI smoke suite (141 tests)
+└── tests/                                 # Deterministic scripted-adapter & real subprocess CLI smoke suite (142 tests)
 ```
 
 ```bash

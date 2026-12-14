@@ -354,7 +354,7 @@ relaypass-qoder/
 ├── scripts/release_notes.py               # CHANGELOG.md 发布说明提取与 SemVer 校验脚本
 ├── skills/relaypass-qoder/SKILL.md        # 开箱即用的 Agent Skill
 ├── CHANGELOG.md                           # Keep a Changelog 版本变更记录
-└── tests/                                 # 确定性脚手架适配器与真实子进程 CLI 冒烟测试集（141 项）
+└── tests/                                 # 确定性脚手架适配器与真实子进程 CLI 冒烟测试集（142 项）
 ```
 
 ```bash

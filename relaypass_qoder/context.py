@@ -145,53 +145,13 @@ def _resolve_should_isolate(
     return False, "task_branch"
 
 
-@dataclass
-class RunContext:
-    # Immutable run config & resolved policy
-    rid: str
-    t_start: float
-    reply_mode: bool
-    brief: str
-    reply_message: str
-    source_cwd: Path
-    exec_cwd: Path
-    report_source_cwd: str | None
-    report_worktree_path: str | None
-    worktree_info: dict[str, str] | None
+@dataclass(frozen=True, slots=True)
+class InvocationPolicy:
+    """Resolved adapter capabilities and per-call overrides for one run."""
+
     profile: QoderProfile
-    route: RouteSpec
-    store: JobStore
-    run_dir: Path
-    events_log_path: Path
-    tlog: Path
-    adapter: BackendAdapter
-    slot_role: str
-    allow_list: list[str]
-    deny_list: list[str]
-    audit_list: list[str]
-    verify_list: list[str]
-    forbid_commit: bool
-    allow_non_git: bool
-    eff_max_files: int | None
-    eff_max_diff: int | None
-    eff_block_secrets: bool
-    effort: str | None
-    hard: bool
-    exec_eff_primary: str
-    exec_eff_fallback: str | None
-    exec_fb_deferred: bool
-    reply_model: str | None
-    reply_resume_sid: str | None
-    reviewer_effort: str | None
-    reviewer_hard: bool
-    rev_eff_primary: str | None
-    rev_eff_fallback: str | None
-    rev_fb_deferred: bool
-    skip_review: bool
-    effective_auto_prune: bool
     timeout_override: int | None
     reviewer_timeout_override: int | None
-    verify_timeout: int
     max_output_tokens: int | None
     max_model_request_retries: int | None
     max_turns_override: int | None
@@ -199,59 +159,7 @@ class RunContext:
     max_turns_supported: bool
     context_window_supported: bool
     binary: str | None
-    quiet: bool
-    on_event: Callable[[dict[str, Any]], None] | None
     transient_retry_delay: float
-    preflight_paths: list[str]
-    preflight_warnings: list[str]
-    # Injectable hook callables
-    run_verify_fn: Callable[..., Any]
-    append_trial_metric_fn: Callable[[Path, dict[str, Any]], None]
-    prune_jobs_fn: Callable[..., dict[str, Any]]
-    # Mutable runtime state
-    fallback_events: list[dict[str, Any]] = field(default_factory=list)
-    fix_rounds: int = 0
-    round_seq: int = 0
-    executor_log: str | None = None
-    reviewer_log: str | None = None
-    verify_log: str | None = None
-    last_verify_dict: dict[str, Any] | None = None
-    patch_path: str | None = None
-    job_record: dict[str, Any] | None = None
-    initial_snap: Any = None
-    active_gate_baseline: Any = None
-    active_gate_reviewer: bool = False
-    session_credits: dict[str, float] = field(default_factory=dict)
-    attempts: list[dict[str, Any]] = field(default_factory=list)
-    failed_credits_sum: float = 0.0
-    has_failed_credits: bool = False
-    failed_duration_ms: int = 0
-    finalized: bool = False
-    actual_executor: str | None = None
-    actual_executor_effort: str | None = None
-    actual_executor_sid: str | None = None
-    executor_fallback_used: bool = False
-    exec_result: RoundResult | None = None
-    exec_gate_touched: list[str] = field(default_factory=list)
-    exec_parsed_summary: str = ""
-    executor_meta: dict[str, Any] | None = None
-    reviewer_meta: dict[str, Any] | None = None
-    active_review_status: str = "NONE"
-    active_findings: list[str] = field(default_factory=list)
-    active_review_summary: str = ""
-    active_inferred_verdict: bool = False
-    fix_unavailable_reason: str | None = None
-
-    def progress(self, message: str) -> None:
-        _progress(self.quiet, message)
-
-    def emit_phase(self, event_type: str, **fields: Any) -> dict[str, Any]:
-        event: dict[str, Any] = {"ts": utc_now(), "event": event_type, "job_id": self.rid, **fields}
-        with contextlib.suppress(OSError), self.events_log_path.open("a", encoding="utf-8", newline="\n") as fh:
-            fh.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
-        if self.on_event is not None:
-            self.on_event(event)
-        return event
 
     def max_turns_for(self, model_name: str) -> int | None:
         if self.max_turns_override is not None:
@@ -278,6 +186,17 @@ class RunContext:
         ):
             return spec.hard_timeout
         return spec.timeout
+
+
+@dataclass
+class AttemptLedger:
+    """Track per-session credit deltas and failed attempts across all stages."""
+
+    session_credits: dict[str, float] = field(default_factory=dict)
+    attempts: list[dict[str, Any]] = field(default_factory=list)
+    failed_credits_sum: float = 0.0
+    has_failed_credits: bool = False
+    failed_duration_ms: int = 0
 
     def account_attempt(
         self,
@@ -355,6 +274,104 @@ class RunContext:
             raise
 
 
+@dataclass
+class RunContext:
+    calls: InvocationPolicy
+    ledger: AttemptLedger
+    # Run inputs and workspace
+    rid: str
+    t_start: float
+    reply_mode: bool
+    brief: str
+    reply_message: str
+    source_cwd: Path
+    exec_cwd: Path
+    report_source_cwd: str | None
+    report_worktree_path: str | None
+    worktree_info: dict[str, str] | None
+    route: RouteSpec
+    store: JobStore
+    run_dir: Path
+    events_log_path: Path
+    tlog: Path
+    adapter: BackendAdapter
+    slot_role: str
+    allow_list: list[str]
+    deny_list: list[str]
+    audit_list: list[str]
+    verify_list: list[str]
+    forbid_commit: bool
+    allow_non_git: bool
+    eff_max_files: int | None
+    eff_max_diff: int | None
+    eff_block_secrets: bool
+    effort: str | None
+    hard: bool
+    exec_eff_primary: str
+    exec_eff_fallback: str | None
+    exec_fb_deferred: bool
+    reply_model: str | None
+    reply_resume_sid: str | None
+    reviewer_effort: str | None
+    reviewer_hard: bool
+    rev_eff_primary: str | None
+    rev_eff_fallback: str | None
+    rev_fb_deferred: bool
+    skip_review: bool
+    effective_auto_prune: bool
+    verify_timeout: int
+    quiet: bool
+    on_event: Callable[[dict[str, Any]], None] | None
+    preflight_paths: list[str]
+    preflight_warnings: list[str]
+    # Injectable hook callables
+    run_verify_fn: Callable[..., Any]
+    append_trial_metric_fn: Callable[[Path, dict[str, Any]], None]
+    prune_jobs_fn: Callable[..., dict[str, Any]]
+    # Mutable runtime state
+    fallback_events: list[dict[str, Any]] = field(default_factory=list)
+    fix_rounds: int = 0
+    round_seq: int = 0
+    executor_log: str | None = None
+    reviewer_log: str | None = None
+    verify_log: str | None = None
+    last_verify_dict: dict[str, Any] | None = None
+    patch_path: str | None = None
+    job_record: dict[str, Any] | None = None
+    initial_snap: Any = None
+    active_gate_baseline: Any = None
+    active_gate_reviewer: bool = False
+    finalized: bool = False
+    actual_executor: str | None = None
+    actual_executor_effort: str | None = None
+    actual_executor_sid: str | None = None
+    executor_fallback_used: bool = False
+    exec_result: RoundResult | None = None
+    exec_gate_touched: list[str] = field(default_factory=list)
+    exec_parsed_summary: str = ""
+    executor_meta: dict[str, Any] | None = None
+    reviewer_meta: dict[str, Any] | None = None
+    active_review_status: str = "NONE"
+    active_findings: list[str] = field(default_factory=list)
+    active_review_summary: str = ""
+    active_inferred_verdict: bool = False
+    fix_unavailable_reason: str | None = None
+
+    @property
+    def profile(self) -> QoderProfile:
+        return self.calls.profile
+
+    def progress(self, message: str) -> None:
+        _progress(self.quiet, message)
+
+    def emit_phase(self, event_type: str, **fields: Any) -> dict[str, Any]:
+        event: dict[str, Any] = {"ts": utc_now(), "event": event_type, "job_id": self.rid, **fields}
+        with contextlib.suppress(OSError), self.events_log_path.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
+        if self.on_event is not None:
+            self.on_event(event)
+        return event
+
 def initialize_job_state(ctx: RunContext, *, reply_job: dict[str, Any] | None) -> None:
     if ctx.reply_mode:
         assert reply_job is not None
@@ -418,10 +435,10 @@ def initialize_job_state(ctx: RunContext, *, reply_job: dict[str, Any] | None) -
             "block_secrets": bool(ctx.eff_block_secrets),
             "reviewer_effort": ctx.reviewer_effort,
             "reviewer_hard": bool(ctx.reviewer_hard),
-            "max_output_tokens": ctx.max_output_tokens,
-            "max_model_request_retries": ctx.max_model_request_retries,
-            "max_turns_override": ctx.max_turns_override,
-            "context_window_override": ctx.context_window_override,
+            "max_output_tokens": ctx.calls.max_output_tokens,
+            "max_model_request_retries": ctx.calls.max_model_request_retries,
+            "max_turns_override": ctx.calls.max_turns_override,
+            "context_window_override": ctx.calls.context_window_override,
             "brief": ctx.brief.strip(),
             "task_type": ctx.route.name,
             "route_skip_review": bool(ctx.skip_review),
