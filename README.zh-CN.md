@@ -162,7 +162,7 @@ relaypass-qoder run --cwd /path/to/repo --allow "src/app.py" --allow "tests/test
 ```json
 {
   "run_id": "qoder-backend_and_debu-20261214_100537Z-3bd39e",
-  "version": "0.7.5",
+  "version": "0.7.6",
   "task_type": "backend_and_debug",
   "status": "READY_FOR_COORDINATOR",
   "review_status": "PASS",
@@ -312,8 +312,6 @@ relaypass doctor --state-dir ~/.config/relaypass-qoder/state --backend qoder --f
 
 ---
 
----
-
 ## 常见问题（FAQ）
 
 - **为什么只支持三个模型？** 模型池刻意冻结在经本机 `qodercli` 实测验证过档位支持、超时可控且能形成跨家独立复核的三款模型（`DeepSeek-Flash`、`GLM-5.4`、`Qwen4-Max`）。
@@ -333,22 +331,30 @@ relaypass doctor --state-dir ~/.config/relaypass-qoder/state --backend qoder --f
 ```text
 relaypass-qoder/
 ├── .github/workflows/
-│   ├── ci.yml                             # Ruff、mypy、最低依赖 relaypass==1.7.1、wheel 校验、Ubuntu/Windows Py 3.11-3.13
+│   ├── ci.yml                             # Ruff、mypy、最低依赖 relaypass==1.7.1、wheel 真实 CLI 冒烟、Ubuntu/Windows/macOS Py 3.11-3.13
 │   └── release.yml                        # 基于 CHANGELOG.md 的 Tag 驱动 Draft GitHub Release 工作流
 ├── bin/relaypass-qoder.cmd                # Windows 防遮蔽启动器（-P -X utf8）
 ├── docs/assets/                           # 定制 Logo、自托管 SVG 徽章、Archify 中英双语亮/暗流程图
 ├── relaypass_qoder/
 │   ├── cli.py                             # 纯 UTF-8 JSON CLI（probe / routes / run / reply / stats / prune / ops）
 │   ├── config.py                          # 严格 TOML 配置加载与 Fail-Loud 模型/强度/并发槽校验
+│   ├── context.py                         # RunContext 运行上下文、worktree 隔离与任务状态初始化
+│   ├── executor.py                        # 阶段 1 执行、降级交棒与 Fix Round 复修
 │   ├── ops.py                             # 沙箱化纯 CLI 效率工具（read / outline / verify）
+│   ├── prompt_builder.py                  # Prompt 模板构建、diff 截断格式化与外部路径预检
 │   ├── prune.py                           # Fail-Closed 任务留存与 ~/.qoder 孤儿清理器（默认保护 need_input/blocked）
-│   ├── router.py                          # 三阶段六路由编排器、暖会话复检、单轮尾注补票与遥测记录
+│   ├── recovery.py                        # 错误分类增强、推理强度核验与瞬时断网/零轮重试恢复
+│   ├── reporting.py                       # Findings 展示截断、轮次持久化与 RelayReport 终态输出
+│   ├── reviewer.py                        # 复核裁决解析、阶段 2 独立复核、暖复审与尾注补票
+│   ├── router.py                          # 对外公共 API、兼容重导出与三阶段顶层编排入口
+│   ├── telemetry.py                       # Credits、权限拒绝、transcript 元数据与试运行统计
+│   ├── verification.py                    # 本地验证命令执行与 Verify 后工作区/门禁同步
 │   ├── profiles/qoder-cn-flagships.toml   # 冻结三剑客六路由配置（随 wheel 打包）
 │   └── prompts/{executor,reviewer}.md     # 阶段 1 / 2 Prompt 模板（随 wheel 打包）
 ├── scripts/release_notes.py               # CHANGELOG.md 发布说明提取与 SemVer 校验脚本
 ├── skills/relaypass-qoder/SKILL.md        # 开箱即用的 Agent Skill
 ├── CHANGELOG.md                           # Keep a Changelog 版本变更记录
-└── tests/                                 # 基于确定性脚手架适配器的全量单测与 CLI 测试（136 项）
+└── tests/                                 # 确定性脚手架适配器与真实子进程 CLI 冒烟测试集（141 项）
 ```
 
 ```bash

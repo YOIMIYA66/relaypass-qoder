@@ -83,7 +83,7 @@ def test_render_release_for_repo_changelog_matches_current_version_and_format(tm
             "--init-file",
             str(REPO_ROOT / "relaypass_qoder" / "__init__.py"),
             "--prev-tag",
-            "v0.7.4",
+            "v0.7.5",
             "--check-version",
             "--out-title",
             str(out_title),
@@ -97,7 +97,7 @@ def test_render_release_for_repo_changelog_matches_current_version_and_format(tm
     body = out_body.read_text(encoding="utf-8")
     assert title.startswith(f"{tag} — ")
     assert body.startswith("## Highlights\n")
-    assert f"## Full Changelog\n- https://github.com/YOIMIYA66/relaypass-qoder/compare/v0.7.4...{tag}\n" in body
+    assert f"## Full Changelog\n- https://github.com/YOIMIYA66/relaypass-qoder/compare/v0.7.5...{tag}\n" in body
     # Ensure pure UTF-8 without BOM.
     assert not out_body.read_bytes().startswith(b"\xef\xbb\xbf")
 

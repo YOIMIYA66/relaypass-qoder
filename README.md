@@ -162,7 +162,7 @@ Does the task modify repository files?
 ```json
 {
   "run_id": "qoder-backend_and_debu-20261214_100537Z-3bd39e",
-  "version": "0.7.5",
+  "version": "0.7.6",
   "task_type": "backend_and_debug",
   "status": "READY_FOR_COORDINATOR",
   "review_status": "PASS",
@@ -312,8 +312,6 @@ relaypass doctor --state-dir ~/.config/relaypass-qoder/state --backend qoder --f
 
 ---
 
----
-
 ## FAQ
 
 - **Why only three models?** The pool is intentionally frozen to models empirically verified on local `qodercli` (`DeepSeek-Flash`, `GLM-5.4`, `Qwen4-Max`) with known reasoning-effort support, predictable timeouts, and cross-family review separation.
@@ -333,22 +331,30 @@ relaypass doctor --state-dir ~/.config/relaypass-qoder/state --backend qoder --f
 ```text
 relaypass-qoder/
 ├── .github/workflows/
-│   ├── ci.yml                             # Ruff, mypy, min-deps (relaypass==1.7.1), wheel check, Ubuntu/Windows Py 3.11-3.13
+│   ├── ci.yml                             # Ruff, mypy, min-deps (relaypass==1.7.1), wheel CLI smoke, Ubuntu/Windows/macOS Py 3.11-3.13
 │   └── release.yml                        # Tag-driven Draft GitHub Release workflow backed by CHANGELOG.md
 ├── bin/relaypass-qoder.cmd                # Windows isolated launcher (-P -X utf8)
 ├── docs/assets/                           # Logo, self-hosted SVG badges, and Archify EN/ZH dark/light workflow SVGs
 ├── relaypass_qoder/
 │   ├── cli.py                             # Pure UTF-8 JSON CLI (probe, routes, run, reply, stats, prune, ops)
 │   ├── config.py                          # Strict TOML profile loader & fail-loud model/effort/slot validator
+│   ├── context.py                         # Typed RunContext state, git/worktree isolation & job initialization
+│   ├── executor.py                        # Stage 1 execution, fallback handoff & Fix Round
 │   ├── ops.py                             # Sandboxed pure-CLI workspace helpers (read, outline, verify)
+│   ├── prompt_builder.py                  # Prompt templates, diff formatting & external brief path detection
 │   ├── prune.py                           # Fail-closed retention & ~/.qoder orphan pruner (protects need_input/blocked)
-│   ├── router.py                          # 3-stage 6-route orchestrator, warm re-review, trailer clarify & telemetry
+│   ├── recovery.py                        # Error enrichment, effort verification & resilient round retries
+│   ├── reporting.py                       # Findings cap, job round persistence & RelayReport finalization
+│   ├── reviewer.py                        # Verdict/findings parser, Stage 2 cross-review, warm re-review & clarification
+│   ├── router.py                          # Public API, backward-compatible re-exports & top-level orchestration
+│   ├── telemetry.py                       # Credits, permission denials, transcript metadata & trial stats
+│   ├── verification.py                    # Local verify commands & post-verify workspace/gate sync
 │   ├── profiles/qoder-cn-flagships.toml   # Frozen Three-Model Six-Route profile (bundled in wheel)
 │   └── prompts/{executor,reviewer}.md     # Stage 1 & Stage 2 prompt templates (bundled in wheel)
 ├── scripts/release_notes.py               # CHANGELOG.md release-note extractor & SemVer guard
 ├── skills/relaypass-qoder/SKILL.md        # Ready-to-register Agent Skill
 ├── CHANGELOG.md                           # Keep a Changelog release history
-└── tests/                                 # Deterministic scripted-adapter unit & CLI test suite (136 tests)
+└── tests/                                 # Deterministic scripted-adapter & real subprocess CLI smoke suite (141 tests)
 ```
 
 ```bash
