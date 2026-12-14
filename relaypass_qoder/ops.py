@@ -408,9 +408,14 @@ class WorkspaceOps:
         env = dict(os.environ)
         env["PYTHONUTF8"] = "1"
         src_dir = self._root / "src"
+        py_entry: Path | None = None
         if src_dir.is_dir():
+            py_entry = src_dir
+        elif any((self._root / marker).is_file() for marker in ("pyproject.toml", "setup.py", "setup.cfg")):
+            py_entry = self._root
+        if py_entry is not None:
             existing = env.get("PYTHONPATH")
-            env["PYTHONPATH"] = str(src_dir) + (os.pathsep + existing if existing else "")
+            env["PYTHONPATH"] = str(py_entry) + (os.pathsep + existing if existing else "")
 
         started = time.perf_counter()
         try:

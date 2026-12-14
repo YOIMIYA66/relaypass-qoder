@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shutil
 import stat
 import time
@@ -280,6 +281,17 @@ def _has_jsonl_files(project_dir: Path) -> bool:
     return any(not _is_link_or_junction(f) for f in project_dir.glob("*.jsonl"))
 
 
+_WIN_PROJECT_SLUG_RE = re.compile(r"^[A-Za-z]--")
+
+
+def _is_qoder_project_slug(path: Path) -> bool:
+    if not path.is_dir() or _is_link_or_junction(path):
+        return False
+    if _WIN_PROJECT_SLUG_RE.match(path.name):
+        return True
+    return path.name.startswith("-") and (path / ".last-cleanup").exists()
+
+
 def _resolve_qoder_dir(qoder_dir: Path | None) -> Path:
     if qoder_dir is not None:
         return Path(qoder_dir).expanduser()
@@ -512,7 +524,8 @@ def prune_qoder_orphan_logs(
             else:
                 skipped["kept"].append(label)
 
-    # file-history / tmp: only aggressively stale entries (max of min-age and max-age).
+    # file-history / tmp: prune orphan tmp/<project_slug> dirs after min_age_seconds once projects/<slug>
+    # is gone; keep conservative max_age_days threshold for non-project tmp entries and file-history.
     stale_threshold = max(float(min_age_seconds), float(max_age_days) * 86400.0)
     for dir_name, category, counter in (
         ("file-history", "file_history", "file_history_pruned_count"),
@@ -525,6 +538,17 @@ def prune_qoder_orphan_logs(
             label = f"{dir_name}/{child.name}"
             if _is_link_or_junction(child):
                 skipped["symlink"].append(label)
+                continue
+            if dir_name == "tmp" and projects_dir.is_dir() and _is_qoder_project_slug(child):
+                if (projects_dir / child.name).exists():
+                    skipped["live"].append(label)
+                    continue
+                latest = _path_latest_mtime(child)
+                if latest is None or now_ts - latest < min_age_seconds:
+                    skipped["recent"].append(label)
+                    continue
+                if _prune_entry(child, category):
+                    result[counter] += 1
                 continue
             latest = _path_latest_mtime(child)
             if latest is None or now_ts - latest < stale_threshold:

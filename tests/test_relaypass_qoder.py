@@ -3005,7 +3005,7 @@ def test_v070_reuses_upstream_relaypass_171_primitives():
     import relaypass_qoder
     from relaypass_qoder import router
 
-    assert relaypass_qoder.__version__ == "0.7.1"
+    assert relaypass_qoder.__version__ == "0.7.2"
     assert router._blocking_findings is extract_blocking_findings
     assert router._capture_text_files is capture_text_files
     assert router._build_incremental_fix_diff is build_incremental_fix_diff
@@ -3484,3 +3484,125 @@ def test_run_task_passes_profile_context_window_and_supports_override_and_disabl
     )
     assert rep4["status"] == "READY_FOR_COORDINATOR"
     assert ad4.seen_context_windows == [("DeepSeek-Flash", None)]
+
+
+def test_context_window_qoder_adapter_verifies_transcript_runtime_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from relaypass.adapters.qoder import QoderAdapter
+
+    adapter = _ContextWindowQoderAdapter()
+    t_match = tmp_path / "match.jsonl"
+    t_match.write_text(
+        json.dumps({"type": "runtime-config", "model": "dfmodel", "contextWindow": 400000}) + "\n",
+        encoding="utf-8",
+    )
+    t_drop = tmp_path / "drop.jsonl"
+    t_drop.write_text(
+        json.dumps({"type": "runtime-config", "model": "dfmodel", "contextWindow": None}) + "\n",
+        encoding="utf-8",
+    )
+    transcripts = iter([str(t_match), str(t_drop)])
+
+    def fake_super_run_round(self: QoderAdapter, **kwargs: Any) -> RoundResult:
+        return RoundResult(
+            backend="qoder",
+            model=kwargs["model"],
+            effort=kwargs["effort"],
+            role=kwargs["role"],
+            native_session_id="11111111-1111-1111-1111-111111111111",
+            response_text="OK",
+            exit_code=0,
+            duration_ms=10,
+            credits=0.01,
+            num_turns=1,
+            transcript_path=next(transcripts),
+            warnings=[],
+            raw_meta={},
+        )
+
+    monkeypatch.setattr(QoderAdapter, "run_round", fake_super_run_round)
+
+    r_ok = adapter.run_round(
+        prompt="ok",
+        cwd=tmp_path,
+        role="worker",
+        model="DeepSeek-Flash",
+        effort="high",
+        resume_session_id=None,
+        round_dir=tmp_path,
+        timeout=60,
+        context_window=400000,
+    )
+    assert r_ok.raw_meta["requested_context_window"] == 400000
+    assert r_ok.raw_meta["verified_context_window"] == 400000
+    assert r_ok.warnings == []
+
+    r_warn = adapter.run_round(
+        prompt="ok",
+        cwd=tmp_path,
+        role="worker",
+        model="DeepSeek-Flash",
+        effort="high",
+        resume_session_id=None,
+        round_dir=tmp_path,
+        timeout=60,
+        context_window=400000,
+    )
+    assert r_warn.raw_meta["verified_context_window"] is None
+    assert any("contextWindow=None" in w for w in r_warn.warnings)
+
+
+def test_reply_task_inherits_context_window_and_reviewer_hard_from_job(tmp_path: Path):
+    class TrackingAdapter(ScriptedQoderAdapter):
+        def __init__(self, steps: list[dict[str, Any]]):
+            super().__init__(steps)
+            self.seen: list[tuple[str, str | None, int | None]] = []
+
+        def run_round(self, *args: Any, context_window: int | None = None, **kwargs: Any) -> RoundResult:
+            self.seen.append((str(kwargs.get("model") or ""), kwargs.get("effort"), context_window))
+            return super().run_round(*args, **kwargs)
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    state = tmp_path / "state"
+    tlog = tmp_path / "trial.jsonl"
+    ad1 = TrackingAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "response": "Need clarification.\nRELAY_STATUS: NEED_INPUT\nRELAY_QUESTION: Add or sub?",
+        },
+    ])
+    rep1 = run_task(
+        cwd=repo,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        reviewer_hard=True,
+        context_window_override=1000000,
+        allow_globs=["src/app.py"],
+        state_dir=state,
+        trial_log_path=tlog,
+        quiet=True,
+        adapter_factory=lambda: ad1,
+    )
+    assert rep1["status"] == "NEED_INPUT"
+    assert ad1.seen == [("DeepSeek-Flash", "high", 1000000)]
+
+    ad2 = TrackingAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Fixed.\nRELAY_STATUS: DONE",
+        },
+        {"expect_model": "Qwen4-Max", "response": "Clean.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: ok"},
+    ])
+    rep2 = reply_task(
+        run_id=rep1["run_id"],
+        message="Use addition.",
+        state_dir=state,
+        trial_log_path=tlog,
+        quiet=True,
+        adapter_factory=lambda: ad2,
+    )
+    assert rep2["status"] == "READY_FOR_COORDINATOR"
+    assert ad2.seen == [("DeepSeek-Flash", "high", 1000000), ("Qwen4-Max", "xhigh", 1000000)]
