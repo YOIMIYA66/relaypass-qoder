@@ -15,6 +15,9 @@ trial_window_max = 20
 auto_prune = true
 prune_keep_last = 20
 prune_max_age_days = 7
+auto_prune_qoder_orphans = true
+worktree_mode = "never"
+protect_default_branch = false
 
 # Empirically verified on local qodercli 1.1.110:
 # - DeepSeek-Flash (0.1x) defaults to `high` and allows explicit `max` via --hard (`medium`/`xhigh` degrade to null).
@@ -28,7 +31,7 @@ supported_efforts = ["high", "max"]
 recommended_context = "200K-1M"
 timeout = 900
 hard_timeout = 1200
-max_turns = 80
+max_turns = 95
 notes = "Daily primary executor (0.1x) for scoped backend/bugfix/scripts/frontend tasks; defaults to explicit high (900s), supports max via --hard (auto-widened to 1200s); never downgrade to medium/low."
 
 [models."GLM-5.4"]
@@ -38,7 +41,7 @@ hard_effort = "high"
 supported_efforts = ["high"]
 recommended_context = "200K"
 timeout = 1200
-max_turns = 50
+max_turns = 95
 notes = "Heavy multi-file backend refactoring, performance optimization, scientific core, and security audit (0.8x); locked to explicit high with 1200s timeout to prevent Loop Transformer marathon stalls."
 
 [models."Qwen4-Max"]

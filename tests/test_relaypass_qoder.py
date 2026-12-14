@@ -22,12 +22,21 @@ from relaypass_qoder.config import (
 from relaypass_qoder.router import (
     _blocking_findings,
     _build_fix_feedback,
+    _build_reviewer_prompt,
+    _detect_external_brief_paths,
+    _format_diff_excerpt,
     _incremental_credits,
     _parse_qoder_review,
     load_trial_stats,
     reply_task,
     run_task,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_qoder_config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Never let auto-prune hooks touch the real ~/.qoder during tests.
+    monkeypatch.setenv("QODER_CONFIG_DIR", str(tmp_path / "qoder-home"))
 
 
 def _init_repo(repo: Path) -> None:
@@ -2577,15 +2586,15 @@ def test_model_max_turns_caps_load_and_are_exposed_by_probe_and_routes(
     import relaypass_qoder.cli as cli_module
 
     profile = load_profile()
-    assert profile.models["DeepSeek-Flash"].max_turns == 80
-    assert profile.models["GLM-5.4"].max_turns == 50
+    assert profile.models["DeepSeek-Flash"].max_turns == 95
+    assert profile.models["GLM-5.4"].max_turns == 95
     assert profile.models["Qwen4-Max"].max_turns == 45
 
     rc_routes = cli_main(["routes"])
     routes_out = json.loads(capsys.readouterr().out)
     assert rc_routes == 0
-    assert routes_out["models"]["DeepSeek-Flash"]["max_turns"] == 80
-    assert routes_out["models"]["GLM-5.4"]["max_turns"] == 50
+    assert routes_out["models"]["DeepSeek-Flash"]["max_turns"] == 95
+    assert routes_out["models"]["GLM-5.4"]["max_turns"] == 95
     assert routes_out["models"]["Qwen4-Max"]["max_turns"] == 45
 
     class FakeProbeAdapter:
@@ -2596,8 +2605,8 @@ def test_model_max_turns_caps_load_and_are_exposed_by_probe_and_routes(
     rc_probe = cli_main(["probe"])
     probe_out = json.loads(capsys.readouterr().out)
     assert rc_probe == 0
-    assert probe_out["flagship_models"]["DeepSeek-Flash"]["max_turns"] == 80
-    assert probe_out["flagship_models"]["GLM-5.4"]["max_turns"] == 50
+    assert probe_out["flagship_models"]["DeepSeek-Flash"]["max_turns"] == 95
+    assert probe_out["flagship_models"]["GLM-5.4"]["max_turns"] == 95
     assert probe_out["flagship_models"]["Qwen4-Max"]["max_turns"] == 45
 
 
@@ -2998,3 +3007,237 @@ def test_v070_reuses_upstream_relaypass_171_primitives():
     assert router._blocking_findings is extract_blocking_findings
     assert router._capture_text_files is capture_text_files
     assert router._build_incremental_fix_diff is build_incremental_fix_diff
+
+
+def test_format_diff_excerpt_caps_and_marks_truncation():
+    small = "a" * 100
+    assert _format_diff_excerpt(small, max_chars=100) == small
+    assert _format_diff_excerpt(small, max_chars=32000) == small
+
+    big = "b" * 40000
+    out = _format_diff_excerpt(big, max_chars=32000)
+    assert out.startswith(big[:32000])
+    assert "... [diff truncated: showing 32,000 / 40,000 chars" in out
+    assert out.endswith("inspect remaining touched files directly via Read]")
+    # Idempotent: formatting an already-annotated excerpt never double-truncates.
+    assert _format_diff_excerpt(out, max_chars=32000) == out
+
+
+def test_reviewer_prompt_uses_32k_diff_cap_with_marker():
+    profile = load_profile()
+    route = profile.routes["backend_and_debug"]
+    diff = "+".join(["x"] * 40000)
+    prompt = _build_reviewer_prompt(
+        "Fix add()",
+        route=route,
+        round_index=1,
+        executor_report="done",
+        touched_files=["src/app.py"],
+        diff_excerpt=diff,
+        verify_summary="",
+    )
+    assert "diff truncated: showing 32,000 / 79,999 chars" in prompt
+
+
+def test_detect_external_brief_paths_flags_external_and_ignores_urls_and_workspace(tmp_path: Path):
+    inside = tmp_path / "src" / "app.py"
+    inside.parent.mkdir()
+    inside.write_text("print('x')\n", encoding="utf-8")
+    win_path = r"C:\Users\me\.gemini\scratch\notes.md"
+    brief = (
+        f"Edit {inside} and {win_path} and Q:/external-scratch/file.py "
+        "plus /home/user/repo and /tmp/scratch/out.txt. "
+        "Docs: https://example.com/tmp/page and http://host/home/doc."
+    )
+
+    paths = _detect_external_brief_paths(brief, tmp_path)
+
+    assert str(inside) not in paths
+    assert win_path in paths
+    assert "Q:/external-scratch/file.py" in paths
+    assert "/home/user/repo" in paths
+    assert "/tmp/scratch/out.txt" in paths
+    assert not any("example.com" in p or "host/home" in p for p in paths)
+    assert len(paths) == len(set(paths))
+
+
+def test_run_task_reports_preflight_warnings_for_external_brief_paths(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    adapter = ScriptedQoderAdapter([
+        {"expect_model": "Qwen4-Max", "response": "Explored.\nRELAY_STATUS: DONE"},
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Inspect Q:/external-scratch/dump.txt and /home/other/repo",
+        task_type="explore_and_spec",
+        allow_non_git=True,
+        state_dir=tmp_path / "state",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        adapter_factory=lambda: adapter,
+    )
+
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    joined = " ".join(report["preflight_warnings"])
+    assert "Q:/external-scratch/dump.txt" in joined
+    assert "/home/other/repo" in joined
+    events = (tmp_path / "state" / "jobs" / report["run_id"] / "events.jsonl").read_text(
+        encoding="utf-8"
+    )
+    assert "external_brief_paths_warning" in events
+
+
+def test_run_task_preflight_warnings_empty_for_local_brief(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    adapter = ScriptedQoderAdapter([
+        {"expect_model": "Qwen4-Max", "response": "Explored.\nRELAY_STATUS: DONE"},
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Inspect the repository and summarize it.",
+        task_type="explore_and_spec",
+        allow_non_git=True,
+        state_dir=tmp_path / "state",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        adapter_factory=lambda: adapter,
+    )
+    assert report["preflight_warnings"] == []
+
+
+def _force_default_branch(repo: Path, branch: str = "main") -> None:
+    subprocess.run(
+        ["git", "-C", str(repo), "branch", "-M", branch], check=True, capture_output=True
+    )
+
+
+def test_worktree_mode_auto_isolates_on_default_branch(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _force_default_branch(repo)
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+        },
+        {"expect_model": "Qwen4-Max", "response": "Clean.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: ok"},
+    ])
+
+    report = run_task(
+        cwd=repo,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        worktree_mode="auto",
+        protect_default_branch=True,
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        adapter_factory=lambda: adapter,
+    )
+
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["worktree_path"]
+    assert Path(report["worktree_path"]).is_dir()
+    assert (repo / "src" / "app.py").read_text(encoding="utf-8") == "def add(a, b):\n    return a - b\n"
+
+
+def test_worktree_mode_auto_stays_in_place_on_task_branch(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    subprocess.run(
+        ["git", "-C", str(repo), "checkout", "-b", "feature/task"],
+        check=True,
+        capture_output=True,
+    )
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+        },
+        {"expect_model": "Qwen4-Max", "response": "Clean.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: ok"},
+    ])
+
+    report = run_task(
+        cwd=repo,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        worktree_mode="auto",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        adapter_factory=lambda: adapter,
+    )
+
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["worktree_path"] is None
+    assert report["cwd"] == str(repo.resolve())
+
+
+def test_worktree_mode_auto_isolates_with_unrestricted_peer_worker(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    subprocess.run(
+        ["git", "-C", str(repo), "checkout", "-b", "feature/task"],
+        check=True,
+        capture_output=True,
+    )
+    from relaypass.store import JobStore
+
+    state = tmp_path / "state"
+    JobStore(state, max_concurrent=6).acquire_slot(
+        "peer-qoder-run", cwd=repo, role="worker", allow_globs=[]
+    )
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+        },
+        {"expect_model": "Qwen4-Max", "response": "Clean.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: ok"},
+    ])
+
+    report = run_task(
+        cwd=repo,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        worktree_mode="auto",
+        allow_globs=["src/app.py"],
+        state_dir=state,
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        adapter_factory=lambda: adapter,
+    )
+
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["worktree_path"]
+    assert Path(report["worktree_path"]).is_dir()
+    assert report["cwd"] == report["worktree_path"]
+    assert (repo / "src" / "app.py").read_text(encoding="utf-8") == "def add(a, b):\n    return a - b\n"
+
+
+def test_protect_default_branch_rejects_in_place_default_edits(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _force_default_branch(repo)
+
+    with pytest.raises(RelayError) as exc:
+        run_task(
+            cwd=repo,
+            brief="Fix add()",
+            task_type="backend_and_debug",
+            worktree_mode="never",
+            protect_default_branch=True,
+            allow_globs=["src/app.py"],
+            state_dir=tmp_path / "state",
+            trial_log_path=tmp_path / "trial.jsonl",
+            quiet=True,
+            adapter_factory=lambda: ScriptedQoderAdapter([]),
+        )
+
+    assert exc.value.code == "default_branch_protected"

@@ -258,12 +258,42 @@ def _project_latest_mtime(project_dir: Path) -> float | None:
     return latest
 
 
+def _path_latest_mtime(path: Path) -> float | None:
+    """Latest mtime across a file or directory tree, never following links."""
+    try:
+        latest = path.stat(follow_symlinks=False).st_mtime
+    except OSError:
+        return None
+    if not path.is_dir() or _is_link_or_junction(path):
+        return latest
+    for root, dir_names, file_names in os.walk(path, followlinks=False):
+        for name in [*dir_names, *file_names]:
+            candidate = Path(root) / name
+            if _is_link_or_junction(candidate):
+                continue
+            with contextlib.suppress(OSError):
+                latest = max(latest, candidate.stat(follow_symlinks=False).st_mtime)
+    return latest
+
+
+def _has_jsonl_files(project_dir: Path) -> bool:
+    return any(not _is_link_or_junction(f) for f in project_dir.glob("*.jsonl"))
+
+
+def _resolve_qoder_dir(qoder_dir: Path | None) -> Path:
+    if qoder_dir is not None:
+        return Path(qoder_dir).expanduser()
+    env = os.environ.get("QODER_CONFIG_DIR")
+    return Path(env).expanduser() if env else Path.home() / ".qoder"
+
+
 def prune_qoder_orphan_transcripts(
     projects_dir: Path | None = None,
     *,
     state_dir: Path | None = None,
     dry_run: bool = False,
     min_age_seconds: float = 600.0,
+    empty_min_age_seconds: float = 86400.0,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Remove Qoder project transcript directories whose recorded cwd no longer exists."""
@@ -283,6 +313,7 @@ def prune_qoder_orphan_transcripts(
         "projects_dir": str(projects_dir),
         "dry_run": bool(dry_run),
         "min_age_seconds": float(min_age_seconds),
+        "empty_min_age_seconds": float(empty_min_age_seconds),
         "total_scanned": 0,
         "pruned_count": 0,
         "pruned_dirs": [],
@@ -301,6 +332,7 @@ def prune_qoder_orphan_transcripts(
         active_cwds = {_normalize_path(c) for c in _active_cwd_paths(Path(state_dir))}
 
     now_ts = time.time() if now is None else float(now)
+    empty_threshold = max(float(min_age_seconds), float(empty_min_age_seconds))
     pruned_dirs: list[str] = result["pruned_dirs"]
     errors: list[dict[str, str]] = result["errors"]
     for child in sorted(projects_dir.iterdir(), key=lambda path: path.name):
@@ -311,6 +343,27 @@ def prune_qoder_orphan_transcripts(
         if not child.is_dir():
             continue
         result["total_scanned"] += 1
+
+        # Empty shell dirs (e.g. only state.json, zero .jsonl transcripts) carry no cwd to
+        # verify; prune them only once they are decisively stale by the conservative threshold.
+        if not _has_jsonl_files(child):
+            empty_mtime = _path_latest_mtime(child)
+            if empty_mtime is None or now_ts - empty_mtime < empty_threshold:
+                skipped["recent"].append(child.name)
+                continue
+            size = _directory_size(child)
+            if dry_run:
+                pruned_dirs.append(child.name)
+                result["freed_bytes"] += size
+                continue
+            try:
+                shutil.rmtree(child, onerror=_remove_readonly)
+            except OSError as exc:
+                errors.append({"project": child.name, "error": str(exc)})
+                continue
+            pruned_dirs.append(child.name)
+            result["freed_bytes"] += size
+            continue
 
         cwds = _scan_project_cwds(child)
         if not cwds:
@@ -342,6 +395,150 @@ def prune_qoder_orphan_transcripts(
 
     result["pruned_count"] = len(pruned_dirs)
     result["kept_count"] = result["total_scanned"] - result["pruned_count"]
+    for values in skipped.values():
+        values.sort()
+    return result
+
+
+def prune_qoder_orphan_logs(
+    qoder_dir: Path | None = None,
+    *,
+    state_dir: Path | None = None,
+    dry_run: bool = False,
+    keep_last_runs: int = 50,
+    max_age_days: float = 7.0,
+    min_age_seconds: float = 600.0,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Prune stale Qoder session logs, run logs, file-history, and tmp directories.
+
+    `state_dir` is accepted for API symmetry with transcript pruning; log cleanup never
+    inspects active job slots because these trees are keyed by project/run, not workspace cwd.
+    """
+    resolved = _resolve_qoder_dir(qoder_dir)
+    skipped: dict[str, list[str]] = {
+        "active": [],
+        "kept": [],
+        "live": [],
+        "recent": [],
+        "symlink": [],
+    }
+    pruned_items: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    result: dict[str, Any] = {
+        "qoder_dir": str(resolved),
+        "dry_run": bool(dry_run),
+        "sessions_pruned_count": 0,
+        "runs_pruned_count": 0,
+        "file_history_pruned_count": 0,
+        "tmp_pruned_count": 0,
+        "total_pruned_count": 0,
+        "freed_bytes": 0,
+        "pruned_items": pruned_items,
+        "skipped": skipped,
+        "errors": errors,
+    }
+    if not resolved.is_dir() or _is_link_or_junction(resolved):
+        if resolved.exists() and _is_link_or_junction(resolved):
+            skipped["symlink"].append(str(resolved))
+        return result
+
+    now_ts = time.time() if now is None else float(now)
+    projects_dir = resolved / "projects"
+    sessions_dir = resolved / "logs" / "sessions"
+    runs_dir = resolved / "logs" / "runs"
+
+    def _prune_entry(candidate: Path, category: str) -> bool:
+        is_dir_entry = candidate.is_dir() and not _is_link_or_junction(candidate)
+        try:
+            size = _directory_size(candidate) if is_dir_entry else candidate.stat(follow_symlinks=False).st_size
+        except OSError as exc:
+            errors.append({"path": str(candidate), "error": str(exc)})
+            return False
+        if not dry_run:
+            try:
+                if is_dir_entry:
+                    shutil.rmtree(candidate, onerror=_remove_readonly)
+                else:
+                    candidate.unlink()
+            except OSError as exc:
+                errors.append({"path": str(candidate), "error": str(exc)})
+                return False
+        pruned_items.append({"category": category, "path": str(candidate), "bytes": size})
+        result["freed_bytes"] += size
+        return True
+
+    # logs/sessions/<project_key>: orphaned when the project key no longer exists.
+    if sessions_dir.is_dir() and not _is_link_or_junction(sessions_dir):
+        for child in sorted(sessions_dir.iterdir(), key=lambda p: p.name):
+            label = f"logs/sessions/{child.name}"
+            if _is_link_or_junction(child):
+                skipped["symlink"].append(label)
+                continue
+            if not child.is_dir():
+                continue
+            if (projects_dir / child.name).exists():
+                skipped["live"].append(label)
+                continue
+            latest = _path_latest_mtime(child)
+            if latest is None or now_ts - latest < min_age_seconds:
+                skipped["recent"].append(label)
+                continue
+            if _prune_entry(child, "sessions"):
+                result["sessions_pruned_count"] += 1
+
+    # logs/runs/<run_dir>: prune by rank or age, always protecting recent runs.
+    if runs_dir.is_dir() and not _is_link_or_junction(runs_dir):
+        run_entries: list[tuple[float, Path]] = []
+        for child in sorted(runs_dir.iterdir(), key=lambda p: p.name):
+            label = f"logs/runs/{child.name}"
+            if _is_link_or_junction(child):
+                skipped["symlink"].append(label)
+                continue
+            if not child.is_dir():
+                continue
+            latest = _path_latest_mtime(child)
+            run_entries.append((latest if latest is not None else 0.0, child))
+        run_entries.sort(key=lambda item: (item[0], item[1].name), reverse=True)
+        for rank, (latest, child) in enumerate(run_entries):
+            label = f"logs/runs/{child.name}"
+            age = now_ts - latest
+            if age < min_age_seconds:
+                skipped["recent"].append(label)
+                continue
+            if rank >= keep_last_runs or age >= max_age_days * 86400.0:
+                if _prune_entry(child, "runs"):
+                    result["runs_pruned_count"] += 1
+            else:
+                skipped["kept"].append(label)
+
+    # file-history / tmp: only aggressively stale entries (max of min-age and max-age).
+    stale_threshold = max(float(min_age_seconds), float(max_age_days) * 86400.0)
+    for dir_name, category, counter in (
+        ("file-history", "file_history", "file_history_pruned_count"),
+        ("tmp", "tmp", "tmp_pruned_count"),
+    ):
+        base = resolved / dir_name
+        if not base.is_dir() or _is_link_or_junction(base):
+            continue
+        for child in sorted(base.iterdir(), key=lambda p: p.name):
+            label = f"{dir_name}/{child.name}"
+            if _is_link_or_junction(child):
+                skipped["symlink"].append(label)
+                continue
+            latest = _path_latest_mtime(child)
+            if latest is None or now_ts - latest < stale_threshold:
+                skipped["recent"].append(label)
+                continue
+            if _prune_entry(child, category):
+                result[counter] += 1
+
+    result["total_pruned_count"] = (
+        result["sessions_pruned_count"]
+        + result["runs_pruned_count"]
+        + result["file_history_pruned_count"]
+        + result["tmp_pruned_count"]
+    )
     for values in skipped.values():
         values.sort()
     return result

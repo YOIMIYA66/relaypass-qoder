@@ -40,8 +40,8 @@ description: Qoder three-model (DeepSeek-Flash, GLM-5.4, Qwen4-Max) six-route co
 - 任何不支持的档位或 transcript 核验不一致都会直接报错中止（`unsupported_effort` / `effort_downgraded`），严禁静默降级。
 - **实战切片、并发槽与超时最佳实践（`v0.7.0` 基于本机百单遥测与 `qodercli 1.1.110` 实测调优）**：
   - **并发槽默认 `max_concurrent = 6`**（支持 `RELAYPASS_QODER_MAX_CONCURRENT` 环境变量覆盖；单仓库多路并发仍建议 ≤ 2–3 路且 `--allow` 严格互斥，多仓库跨项目可安全吃到 6 槽）。
-  - **`DeepSeek-Flash` 选档铁律**：日常 90% 任务**默认稳用 `high`**（默认 `900s` 超时 + `max_turns = 80`，足以覆盖多文件改动与测试套件）；仅在碰到复杂状态机或难缠根因 Bug 时再显式加 `--hard` 升 `max`（自动放宽至 `1200s`；超大跨模块任务仍优先 `perf_and_greenfield` 走 `GLM-5.4` `1200s` + `max_turns = 50` 预算闸门防暴走）。
-  - 默认超时与轮数闸门：**`GLM-5.4` `1200s` / `max_turns=50`**、**`DeepSeek-Flash` `900s`（`--hard` 自动 `1200s`） / `max_turns=80`**、**`Qwen4-Max` `480s` / `max_turns=45`**（可用 `--max-turns N` 单次覆盖）；写任务单批严控 **≤ 10 个文件**。
+  - **`DeepSeek-Flash` 选档铁律**：日常 90% 任务**默认稳用 `high`**（默认 `900s` 超时 + `max_turns = 95`，足以覆盖多文件改动与测试套件）；仅在碰到复杂状态机或难缠根因 Bug 时再显式加 `--hard` 升 `max`（自动放宽至 `1200s`；超大跨模块任务仍优先 `perf_and_greenfield` 走 `GLM-5.4` `1200s` + `max_turns = 95` 预算闸门防暴走）。
+  - 默认超时与轮数闸门：**`GLM-5.4` `1200s` / `max_turns=95`**、**`DeepSeek-Flash` `900s`（`--hard` 自动 `1200s`） / `max_turns=95`**、**`Qwen4-Max` `480s` / `max_turns=45`**（可用 `--max-turns N` 单次覆盖；真实日志显示重型任务常在 78–103 轮内合法完成，故 95 轮为实测校准值）；写任务单批严控 **≤ 10 个文件**。
   - 如需单独调整复核超时请使用 **`--reviewer-timeout`**（避免 `--timeout` 误把主力 Executor 的默认超时截短）。
   - 遇到 0-turn / 0-credit 上游瞬断（如 `HTTP 502` on `models.list`）会自动退避 `3s` 冷重试一次；遇到中途瞬时网络中断（如 `connect EACCES` 且 `resumable=true`）优先同模型同会话 `--resume` 热重试 1 次，避免浪费 fallback；Stage 1 超时或触达 `max_turns` 切 Fallback 时会持久化失败轮次并自动附带已有改动文件清单与 `git diff --stat` 交棒。
   - 遥测 `trial_metrics.jsonl` 加锁写入，同时记录 `primary_pass_ok`（零回退零返工）、`total_credits`、`permission_denials_count`、`unaccounted_timeout_rounds`、分阶段耗时、`inferred_verdict` 与 `version`。
@@ -62,6 +62,22 @@ description: Qoder three-model (DeepSeek-Flash, GLM-5.4, Qwen4-Max) six-route co
 - **`reply` 续跑子命令**：`relaypass-qoder reply <run_id> --message "..."` 恢复 job 记录的 executor 原生会话并复用完整 verify/review/fix/finalize 流水线（`completed` 事件 `operation="reply"`）；累计 credits 按会话去重，不重复计费，且严格递增 `round_index` 保留历史轮次产物。
 - **接入 `relaypass v1.7.1` 内容门禁**：`run` 新增 `--block-secrets`（检测新增行高置信度密钥/Token 泄露）、`--max-files-changed N` 与 `--max-diff-lines N`，并持久化进 `job.json` 在 `reply` 续跑时自动继承（纯只读路由传内容门禁直接 `conflicting_args` fail-loud）。
 - **上游 `relaypass >= 1.7.1` 原生复用**：删除重复的阻塞项筛选、文本快照与增量 diff 实现，直接复用上游 `extract_blocking_findings` / `capture_text_files` / `build_incremental_fix_diff`；`QoderAdapter` 原生提供部分超时遥测（`assistant_turns` / `tool_calls` / `last_tool` / `stdout_bytes`）与 `max_turns` 流式刹车，`relaypass stats` 记录 `start` / `reply` 返工遥测。
+
+### 3.1 v0.7.0 日志驱动优化与 Coordinator 预检铁律
+
+- **Reviewer 32K diff 上限 + 显式截断标记**：Stage 2 初次复核与暖会话复检的 diff 摘要上限统一提升到 `32000` 字符（向上游取 `max_chars + 1` 以准确判断截断）；超限时追加 `... [diff truncated: showing 32,000 / N chars — inspect remaining touched files directly via Read]`，绝不静默截断。
+- **并行只读批处理**：Executor 检查多个独立文件/符号时，应在同一回合并行发起 `Read`/`Grep`/`Glob` 调用以压缩轮次；禁止在 Bash 中 `cat`/`grep`/`sed`/`head`/`tail`，也禁止后台任务或 `sleep`/`tail`/`ps`/临时任务文件轮询（`dont_ask` 会直接拦截）。
+- **Worktree 与 `src` 布局测试卫生**：在仓库或 git worktree 中运行 Python 测试且项目为 `src/` 布局时，务必前置 `PYTHONPATH=src`（如 `PYTHONPATH=src python -X utf8 -m pytest -q <targeted-test>`），避免 editable install 解析到另一份 checkout；迭代期只跑定向测试，收尾最多跑一次全量测试。
+- **Coordinator 预检铁律**：
+  - `--brief` 中绝不引用工作区外路径（如 `.gemini/.../scratch/...`、`/tmp/...`、`C:\...`）；`run` 会对检测到的外部绝对路径发出非阻塞 `external_brief_paths_warning` 阶段事件并写入 `RelayReport.preflight_warnings`，但引用本身仍应避免。
+  - `--verify-cmd` 中的 `ruff`/`mypy` 必须收敛到 `--allow` 白名单文件（`mypy` 追加 `--follow-imports=silent`），避免追踪到白名单外基线与 `GATE_FAILED` 返工。
+  - 单模块绿地功能 + 单元测试优先 `backend_and_debug`（`DeepSeek-Flash`，疑难加 `--hard`）；`perf_and_greenfield`（`GLM-5.4`）仅留给真正跨模块重型重构 / 性能优化。
+- **智能 worktree 与默认分支保护**：`--worktree-mode {never,auto,always}`（默认读 profile，当前为 `never`）；`auto` 在默认分支（`main`/`master`/`origin/HEAD`）或检测到同一 cwd 活跃 peer worker 时自动隔离，已在非默认任务分支或 linked worktree 时绝不重复嵌套。`--protect-default-branch` 在解析为“默认分支原地编辑”时直接以 `default_branch_protected` 失败。
+- **扩展 `~/.qoder` 清理**：`prune --include-qoder-transcripts` 现在同时清理孤儿项目 transcript（含 0 个 `.jsonl` 的空壳目录，按保守的 `empty_min_age_seconds`）以及 `logs/sessions`、`logs/runs`、`file-history`、`tmp`；新增 `--qoder-config-dir` 与 `--keep-last-runs`（默认 50）。当 `policy.auto_prune_qoder_orphans = true` 时，任务完成后的自动清理钩子会一并触发，且清理异常绝不影响已完成任务。
+- **沙箱纯 CLI 效率工具（`relaypass-qoder ops`）**：内置零依赖纯标准库 CLI 子命令，无需额外 MCP 常驻进程或系统提示词工具表膨胀：
+  - `relaypass-qoder ops read [--cwd .] [--deny GLOB] path[:start-end] ...`：一次批量读取多个文件行段（严格路径沙箱 + `--deny` 拦截 + 字节预算截断）。
+  - `relaypass-qoder ops outline [--cwd .] [--deny GLOB] path ...`：Python AST + TS/JS/Go/Rust/PS1 符号大纲提取，免去盲目全文件读/搜。
+  - `relaypass-qoder ops verify [--cwd .] [--verify-cmd ...] [-- <cmd...>]`：自动注入 worktree `PYTHONPATH=src` 与 `PYTHONUTF8=1`，并对超长 stdout/stderr 做头尾摘要截断。
 
 ## 4. 标准调度命令
 
@@ -103,6 +119,12 @@ relaypass-qoder run \
 relaypass-qoder run --cwd "<repo-path>" --task-type security_and_review --brief "..."
 relaypass-qoder run --cwd "<repo-path>" --task-type explore_and_spec --brief "..."
 
+# 智能 worktree 隔离 / 默认分支保护 / 沙箱纯 CLI 效率工具（ops read / outline / verify）
+relaypass-qoder run --cwd "<repo-path>" --brief-file "<brief.md>" --worktree-mode auto --protect-default-branch
+relaypass-qoder ops outline --cwd "<repo-path>" src/foo.py src/bar.py
+relaypass-qoder ops read --cwd "<repo-path>" src/foo.py:1-60 src/bar.py:10-40
+relaypass-qoder ops verify --cwd "<repo-path>" -- python -X utf8 -m pytest -q tests/test_foo.py
+
 # 对 NEED_INPUT 任务继续下发 Coordinator 回复（恢复同一 executor 原生会话；也支持 --message-file）
 relaypass-qoder reply <run_id> \
   --message "Use addition, not subtraction." \
@@ -114,8 +136,8 @@ relaypass-qoder stats --pretty
 relaypass-qoder stats --include-store --days 30 --pretty
 relaypass-qoder stats --store-format markdown --raw --days 30
 
-# 手动清理任务目录（及可选清理 ~/.qoder/projects 已删除 worktree 的孤儿日志）：先预览，再执行
-relaypass-qoder prune --keep-last 20 --include-qoder-transcripts --dry-run --pretty
+# 手动清理任务目录（及可选清理 ~/.qoder 孤儿 transcript / 会话日志 / run 日志 / file-history / tmp）：先预览，再执行
+relaypass-qoder prune --keep-last 20 --include-qoder-transcripts --qoder-config-dir ~/.qoder --keep-last-runs 50 --dry-run --pretty
 relaypass-qoder prune --older-than-days 7 --include-qoder-transcripts
 
 # 单次关闭任务完成后的自动清理

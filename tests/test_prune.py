@@ -14,11 +14,21 @@ from relaypass.core import RelayError, RoundResult
 
 from relaypass_qoder.cli import main as cli_main
 from relaypass_qoder.config import load_profile, package_root
-from relaypass_qoder.prune import prune_jobs, prune_qoder_orphan_transcripts
+from relaypass_qoder.prune import (
+    prune_jobs,
+    prune_qoder_orphan_logs,
+    prune_qoder_orphan_transcripts,
+)
 from relaypass_qoder.router import run_task
 
 NOW = 1_800_000_000.0
 DAY = 86400.0
+
+
+@pytest.fixture(autouse=True)
+def _isolate_qoder_config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Never let auto-prune hooks touch the real ~/.qoder during tests.
+    monkeypatch.setenv("QODER_CONFIG_DIR", str(tmp_path / "qoder-home"))
 
 
 def _make_job(
@@ -660,6 +670,7 @@ def test_cli_prune_include_qoder_transcripts_dry_run_and_delete(
     )
 
     assert rc == 0
+    assert "qoder_logs" in preview
     transcripts = preview["qoder_transcripts"]
     assert transcripts["dry_run"] is True
     assert transcripts["pruned_dirs"] == ["orphan"]
@@ -681,6 +692,7 @@ def test_cli_prune_include_qoder_transcripts_dry_run_and_delete(
     )
 
     assert rc2 == 0
+    assert "qoder_logs" in actual
     assert actual["qoder_transcripts"]["pruned_dirs"] == ["orphan"]
     assert not orphan.exists()
     assert live.is_dir()
@@ -697,3 +709,105 @@ def test_prune_qoder_orphans_skips_project_with_recent_jsonl_mtime(tmp_path: Pat
     assert result["pruned_count"] == 0
     assert result["skipped"]["recent"] == ["fresh-log"]
     assert proj.is_dir()
+
+
+def test_prune_qoder_empty_shell_dir_pruned_only_when_conservatively_stale(tmp_path: Path):
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    stale = projects / "empty-stale"
+    stale.mkdir()
+    (stale / "state.json").write_text("{}", encoding="utf-8")
+    fresh = projects / "empty-fresh"
+    fresh.mkdir()
+    (fresh / "state.json").write_text("{}", encoding="utf-8")
+    for project, age in ((stale, 2 * DAY), (fresh, 60.0)):
+        os.utime(project / "state.json", (NOW - age, NOW - age))
+        os.utime(project, (NOW - age, NOW - age))
+
+    result = prune_qoder_orphan_transcripts(projects, min_age_seconds=600.0, now=NOW)
+
+    assert result["pruned_dirs"] == ["empty-stale"]
+    assert result["empty_min_age_seconds"] == DAY
+    assert not stale.exists()
+    assert fresh.is_dir()
+    assert result["skipped"]["recent"] == ["empty-fresh"]
+
+
+def _make_log_entry(base: Path, name: str, *, mtime: float, payload: bytes = b"log") -> Path:
+    entry = base / name
+    entry.mkdir(parents=True)
+    log_file = entry / "entry.log"
+    log_file.write_bytes(payload)
+    os.utime(log_file, (mtime, mtime))
+    os.utime(entry, (mtime, mtime))
+    return entry
+
+
+def test_prune_qoder_orphan_logs_protects_live_recent_and_symlinks(tmp_path: Path):
+    qoder = tmp_path / "qoder"
+    (qoder / "projects" / "live-key").mkdir(parents=True)
+    sessions = qoder / "logs" / "sessions"
+    orphan = _make_log_entry(sessions, "orphan-key", mtime=NOW - 1000)
+    live = _make_log_entry(sessions, "live-key", mtime=NOW - 1000)
+    recent = _make_log_entry(sessions, "recent-key", mtime=NOW - 10)
+
+    runs = qoder / "logs" / "runs"
+    run_dirs = [_make_log_entry(runs, f"run-{i:02d}", mtime=NOW - (i + 1) * 1000) for i in range(3)]
+
+    history = qoder / "file-history" / "stale-hist"
+    history.mkdir(parents=True)
+    (history / "old.txt").write_text("old", encoding="utf-8")
+    os.utime(history / "old.txt", (NOW - 8 * DAY, NOW - 8 * DAY))
+    os.utime(history, (NOW - 8 * DAY, NOW - 8 * DAY))
+    fresh_hist = qoder / "file-history" / "fresh-hist"
+    fresh_hist.mkdir(parents=True)
+    (fresh_hist / "new.txt").write_text("new", encoding="utf-8")
+    os.utime(fresh_hist / "new.txt", (NOW - DAY, NOW - DAY))
+    os.utime(fresh_hist, (NOW - DAY, NOW - DAY))
+
+    stale_tmp = qoder / "tmp" / "stale.tmp"
+    stale_tmp.parent.mkdir(parents=True)
+    stale_tmp.write_bytes(b"tmp")
+    os.utime(stale_tmp, (NOW - 8 * DAY, NOW - 8 * DAY))
+
+    link_state: Path | None = None
+    try:
+        link_state = sessions / "linked"
+        link_state.symlink_to(live, target_is_directory=True)
+    except OSError:
+        link_state = None
+
+    preview = prune_qoder_orphan_logs(
+        qoder, dry_run=True, keep_last_runs=1, max_age_days=7, min_age_seconds=600, now=NOW
+    )
+    assert preview["dry_run"] is True
+    assert preview["sessions_pruned_count"] == 1
+    assert preview["runs_pruned_count"] == 2
+    assert orphan.is_dir()
+    assert all(d.is_dir() for d in run_dirs)
+
+    result = prune_qoder_orphan_logs(
+        qoder, keep_last_runs=1, max_age_days=7, min_age_seconds=600, now=NOW
+    )
+
+    assert result["dry_run"] is False
+    assert result["sessions_pruned_count"] == 1
+    assert result["runs_pruned_count"] == 2
+    assert result["file_history_pruned_count"] == 1
+    assert result["tmp_pruned_count"] == 1
+    assert result["total_pruned_count"] == 5
+    assert result["freed_bytes"] > 0
+    assert not orphan.exists()
+    assert live.is_dir()
+    assert recent.is_dir()
+    assert run_dirs[0].is_dir()  # newest run is always protected
+    assert not run_dirs[1].exists()
+    assert not run_dirs[2].exists()
+    assert not history.exists()
+    assert fresh_hist.is_dir()
+    assert not stale_tmp.exists()
+    assert result["skipped"]["live"] == ["logs/sessions/live-key"]
+    assert "logs/sessions/recent-key" in result["skipped"]["recent"]
+    if link_state is not None:
+        assert link_state.is_symlink()
+        assert "logs/sessions/linked" in result["skipped"]["symlink"]
