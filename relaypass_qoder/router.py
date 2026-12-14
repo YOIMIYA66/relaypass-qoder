@@ -23,7 +23,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from relaypass.adapters.base import BackendAdapter
 from relaypass.adapters.qoder import QoderAdapter, parse_stream_json
@@ -115,7 +115,7 @@ def _is_zero_turn_transient_error(exc: RelayError) -> bool:
     )
 
 
-def _is_number(val: Any) -> bool:
+def _is_number(val: Any) -> TypeGuard[int | float]:
     return isinstance(val, (int, float)) and not isinstance(val, bool)
 
 
@@ -1482,8 +1482,9 @@ def run_task(
             )
         if should_isolate:
             wt_path = store.root / "worktrees" / rid
-            worktree_info = create_worktree(source_cwd, wt_path)
-            exec_cwd = Path(worktree_info["worktree_path"])
+            wt_info = create_worktree(source_cwd, wt_path)
+            worktree_info = wt_info
+            exec_cwd = Path(wt_info["worktree_path"])
             _progress(quiet, f"created isolated worktree at {exec_cwd} ({worktree_reason})")
     if reply_mode:
         assert _reply_job is not None
@@ -1797,18 +1798,20 @@ def run_task(
         nonlocal last_verify_dict, verify_log
         _emit_phase("verify_started", commands_count=len(verify_list))
         vr = run_verify_commands(exec_cwd, verify_list, timeout=int(verify_timeout))
-        last_verify_dict = vr.to_dict()
+        verify_dict = vr.to_dict()
+        last_verify_dict = verify_dict
         vp = store.round_dir(rid, max(1, round_seq)) / "verify.json"
-        vp.write_text(json.dumps(last_verify_dict, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+        vp.write_text(json.dumps(verify_dict, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
         verify_log = str(vp)
         if job_record is not None:
-            failed_cmds = [str(item["command"]) for item in last_verify_dict.get("results") or [] if not item.get("passed")]
+            verify_results = list(verify_dict.get("results") or [])
+            failed_cmds = [str(item["command"]) for item in verify_results if not item.get("passed")]
             job_record["last_verify"] = {
                 "passed": bool(vr.passed),
-                "commands_count": len(last_verify_dict.get("results") or []),
+                "commands_count": len(verify_results),
                 "failed_commands": failed_cmds,
                 "report_path": verify_log,
-                "results": list(last_verify_dict.get("results") or []),
+                "results": verify_results,
             }
             store.save_job(job_record)
         _emit_phase(
@@ -2085,24 +2088,27 @@ def run_task(
             initial_snap = WorkspaceSnapshot.from_dict(_reply_job["initial_snapshot"])
             active_gate_baseline = initial_snap
             active_gate_reviewer = False
-            job_record = store.load_job(rid)
-            job_record.setdefault("rounds", [])
-            job_record.setdefault("credits_summary", {})
-            job_record.setdefault("allow_globs", allow_list)
-            job_record.setdefault("deny_globs", deny_list)
-            job_record.setdefault("audit_logs", audit_list)
-            job_record.setdefault("verify_cmds", verify_list)
-            job_record.setdefault("forbid_commit", bool(forbid_commit))
-            job_record.setdefault("allow_non_git", bool(allow_non_git))
-            job_record.setdefault("max_files_changed", eff_max_files)
-            job_record.setdefault("max_diff_lines", eff_max_diff)
-            job_record.setdefault("block_secrets", bool(eff_block_secrets))
-            job_record.setdefault("initial_snapshot", initial_snap.to_dict())
-            job_record.setdefault("task_type", route.name)
-            job_record.setdefault("route_skip_review", bool(skip_review))
-            job_record["state"] = "running"
-            job_record["last_error"] = None
-            store.save_job(job_record)
+            loaded_job = store.load_job(rid)
+            if loaded_job is None:
+                raise RelayError("job_not_found", f"Job {rid!r} could not be loaded for reply")
+            job_record = loaded_job
+            loaded_job.setdefault("rounds", [])
+            loaded_job.setdefault("credits_summary", {})
+            loaded_job.setdefault("allow_globs", allow_list)
+            loaded_job.setdefault("deny_globs", deny_list)
+            loaded_job.setdefault("audit_logs", audit_list)
+            loaded_job.setdefault("verify_cmds", verify_list)
+            loaded_job.setdefault("forbid_commit", bool(forbid_commit))
+            loaded_job.setdefault("allow_non_git", bool(allow_non_git))
+            loaded_job.setdefault("max_files_changed", eff_max_files)
+            loaded_job.setdefault("max_diff_lines", eff_max_diff)
+            loaded_job.setdefault("block_secrets", bool(eff_block_secrets))
+            loaded_job.setdefault("initial_snapshot", initial_snap.to_dict())
+            loaded_job.setdefault("task_type", route.name)
+            loaded_job.setdefault("route_skip_review", bool(skip_review))
+            loaded_job["state"] = "running"
+            loaded_job["last_error"] = None
+            store.save_job(loaded_job)
         else:
             initial_snap = capture_snapshot(exec_cwd, audit_logs=audit_list, deny_globs=deny_list)
             active_gate_baseline = initial_snap
