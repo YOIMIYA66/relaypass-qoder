@@ -17,7 +17,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from relaypass.adapters.qoder import QoderAdapter
 from relaypass.core import RelayError
@@ -51,7 +51,7 @@ STATUS_EXIT_CODES: dict[str, int] = {
 
 
 class _StrictParser(argparse.ArgumentParser):
-    def error(self, message: str) -> None:
+    def error(self, message: str) -> NoReturn:
         raise RelayError("invalid_args", message)
 
 

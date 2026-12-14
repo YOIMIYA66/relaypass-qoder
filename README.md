@@ -19,7 +19,7 @@ Route coding, audit, research, frontend, and scientific tasks across three empir
 
 **English** · [简体中文](README.zh-CN.md)
 
-[Why relaypass-qoder](#why-relaypass-qoder) · [Workflow](#three-stage-six-route-workflow) · [Models & Routes](#three-model-pool--six-route-matrix) · [v0.7.0 Efficiency](#v070-rework--non-delivery-efficiency-pack) · [Install](#installation) · [Quickstart](#quickstart) · [Exit Codes](#exit-codes) · [Agent Skill](skills/relaypass-qoder/SKILL.md)
+[Why relaypass-qoder](#why-relaypass-qoder) · [Workflow](#three-stage-six-route-workflow) · [Models & Routes](#three-model-pool--six-route-matrix) · [v0.7.x Efficiency](#v07x-rework--non-delivery-efficiency-pack) · [Install](#installation) · [Quickstart](#quickstart) · [Exit Codes](#exit-codes) · [Agent Skill](skills/relaypass-qoder/SKILL.md)
 
 </div>
 
@@ -38,7 +38,7 @@ Route coding, audit, research, frontend, and scientific tasks across three empir
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>v0.7.0 Rework &amp; Non-Delivery Efficiency Pack</strong><br />
+      <strong>v0.7.x Rework &amp; Non-Delivery Efficiency Pack</strong><br />
       Strips advisory <code>P3</code> notes out of fix rounds, warms Stage 2 re-review via <code>--resume</code> with an incremental fix diff and anti-goalpost-shifting rules, recovers missing trailers in one cheap turn, and resumes <code>NEED_INPUT</code> jobs via <code>reply &lt;run_id&gt;</code>.
     </td>
     <td width="50%" valign="top">
@@ -125,12 +125,12 @@ Does the task modify repository files?
 
 ---
 
-## `v0.7.0` Rework & Non-Delivery Efficiency Pack
+## `v0.7.x` Rework & Non-Delivery Efficiency Pack
 
 1. **Blocking-Only Fix Feedback** — Filters `Fix Round` prompts strictly to `P0`/`P1`/`P2`/`BLOCKER`/`HIGH`/`MEDIUM` findings and strips non-blocking `P3` advisories so executors stop burning turns refactoring optional nitpicks (full findings remain preserved in `RelayReport`).
 2. **Warm Stage 2 Re-Review (`--resume`) + Incremental Fix Diff** — Resumes the Stage 2 reviewer's read-only native session with only the pure-stdlib incremental fix diff (`difflib.unified_diff`) and an explicit **anti-goalpost-shifting** rule (re-review may only reject unresolved prior blocking items or new `P0`/`P1` regressions). Automatically degrades once to a cold review on session errors without consuming reviewer fallback.
 3. **Pre-Injected `--verify-cmd` & Fail-Fast Preflight** — Injects `--verify-cmd` into Stage 1 prompts, instructs executors to verify `--allow` coverage and spec clarity before editing, restates scope boundaries in fix rounds, and reports `error.gate_details.{in_scope_files, out_of_scope_files}` on `GATE_FAILED`.
-4. **One-Turn Trailer Clarification (`review_clarify`)** — When a reviewer omits a valid `REVIEW_VERDICT:` trailer, runs one cheap read-only clarification turn on the same session while still mechanically blocking contradictory `PASS` verdicts with `P0`–`P2` findings.
+4. **Findings-Scoped Review Parsing & One-Turn Trailer Clarification (`review_clarify`)** — Scopes finding extraction to explicit `## Findings` sections when present (eliminating false-positive contradictory `PASS` overrides from upper verification checklists), and runs one cheap read-only clarification turn on the same session when a reviewer omits a valid `REVIEW_VERDICT:` trailer while still mechanically blocking real `P0`–`P2` contradictory `PASS` verdicts.
 5. **Warm Session Resume (`relaypass-qoder reply <run_id>`)** — Continues `NEED_INPUT` / paused jobs in their recorded native session with cumulative credit deduplication and strictly incrementing `round_index` artifacts.
 6. **`relaypass >= 1.7.1` Content Gates & 6 Slots** — Exposes `--block-secrets`, `--max-files-changed`, and `--max-diff-lines` (persisted across `reply`), raises default `max_concurrent` to `6`, and auto-widens `DeepSeek-Flash --hard` timeout to `1200s`.
 7. **Native `relaypass >= 1.7.1` Upstream Reuse** — Removes duplicated local implementations and inherits upstream behavior directly:

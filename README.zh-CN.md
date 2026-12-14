@@ -19,7 +19,7 @@
 
 [English](README.md) · **简体中文**
 
-[为什么做 relaypass-qoder](#为什么做-relaypass-qoder) · [三阶段工作流](#三阶段六路由协作与门禁架构) · [三剑客与六路由](#三剑客模型池与六路由矩阵) · [v0.7.0 降本特性](#v070-返修与非交付效率包) · [安装](#安装) · [快速上手](#快速上手) · [退出码](#退出码与-relayreport) · [Agent Skill](skills/relaypass-qoder/SKILL.md)
+[为什么做 relaypass-qoder](#为什么做-relaypass-qoder) · [三阶段工作流](#三阶段六路由协作与门禁架构) · [三剑客与六路由](#三剑客模型池与六路由矩阵) · [v0.7.x 降本特性](#v07x-返修与非交付效率包) · [安装](#安装) · [快速上手](#快速上手) · [退出码](#退出码与-relayreport) · [Agent Skill](skills/relaypass-qoder/SKILL.md)
 
 </div>
 
@@ -38,7 +38,7 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>v0.7.0 返修与非交付止血包</strong><br />
+      <strong>v0.7.x 返修与非交付止血包</strong><br />
       Fix 轮严格过滤非阻塞 <code>P3</code> 建议只修 <code>P0–P2</code>；二审通过 <code>--resume</code> 暖复用只读会话仅审增量 fix diff 并禁止移动球门；漏写尾注一轮廉价补票；支持 <code>reply &lt;run_id&gt;</code> 热续跑 <code>NEED_INPUT</code>。
     </td>
     <td width="50%" valign="top">
@@ -125,12 +125,12 @@
 
 ---
 
-## `v0.7.0` 返修与非交付效率包
+## `v0.7.x` 返修与非交付效率包
 
 1. **仅阻塞项返修（过滤 `P3`）** — 自动从复核发现中筛选 `P0`/`P1`/`P2`/`BLOCKER`/`HIGH`/`MEDIUM` 阻塞项喂入 Fix Round，彻底剥离 `P3` 建议防止执行模型浪费轮次大改代码（完整 `findings` 仍保留在 `RelayReport` 供总控参考）。
 2. **暖会话复检（`--resume`）+ 增量 Fix Diff** — 二审复用一审的纯只读原生会话，仅发送纯标准库生成的增量 fix diff（`difflib.unified_diff`）与**反门柱移动规则**（仅允许因未解决的既有阻塞项或本次修复引入的新 `P0`/`P1` 回归打回）；若会话恢复异常，自动同模型冷启动重试一次，不消耗复核回退额度。
 3. **验证命令前置注入 + Fail-Fast 预检** — 自动把 `--verify-cmd` 写入 Stage 1 Prompt 让执行模型先自检再交稿；要求前 1–2 回合先做只读可行性预检避免写完再报 `BLOCKED`；Fix 轮重新声明 `allow`/`deny`/`verify` 边界；`GATE_FAILED` 附带 `error.gate_details.{in_scope_files, out_of_scope_files}` 方便总控秒抢救白名单内成果。
-4. **一轮廉价尾注补票（`review_clarify`）** — 当复核漏写合法 `REVIEW_VERDICT:` 尾注时，沿同一只读会话追问一次仅补 2 行尾注，且仍机械拦截“附带 `P0`–`P2` 阻塞项的矛盾 `PASS`”。
+4. **`## Findings` 作用域解析与一轮廉价尾注补票（`review_clarify`）** — 存在显式 `## Findings` 标题时仅从该节提取缺陷（杜绝核对摘要里的 `P0`/`P1` 编号触发矛盾 `PASS` 误杀）；当复核漏写合法 `REVIEW_VERDICT:` 尾注时沿同一只读会话廉价补票一次，同时仍机械拦截附带真实 `P0`–`P2` 缺陷的矛盾 `PASS`。
 5. **热续跑子命令（`relaypass-qoder reply <run_id>`）** — 针对 `NEED_INPUT` 或暂停任务沿原 `native_session_id` 续跑并走完完整复验与跨家复核流水线，累计 credits 自动去重、`round_index` 严格递增不覆盖旧轮产物。
 6. **原生吃上 `relaypass >= 1.7.1` 红利** — 透传 `--block-secrets`、`--max-files-changed`、`--max-diff-lines` 内容门禁（并持久化到 `reply` 续跑），默认并发槽升至 `6`，`DeepSeek-Flash --hard` 自动放宽超时至 `1200s`。
 7. **上游 `relaypass >= 1.7.1` 原生复用** — 删除重复本地实现，直接继承上游行为：
