@@ -1,11 +1,11 @@
 ---
 name: relaypass-qoder
-description: Qoder three-model (DeepSeek-Flash, GLM-5.4, Qwen4-Max) six-route companion extension built on neutral relaypass >= 1.6.0. Enforces explicit reasoning effort (fail-loud; default high, GLM-5.4 locked at high, DeepSeek-Flash max with 1200s hard timeout / Qwen4-Max xhigh on --hard), 6 concurrent slots, per-model max_turns turn brake, tool-level read-only isolation, content gates (--block-secrets/--max-files-changed/--max-diff-lines), anti-self-review + double-fallback conflict circuit breaker, blocking-only fix feedback, warm session re-review with incremental fix diffs, transient network warm-resume retry, one-turn trailer clarification, compact RelayReport handoff, trial telemetry, orphan transcript pruning, and a `reply <run_id>` resume command. Use when dispatching coding, audit, research, frontend, or scientific tasks to local Qoder Chinese models.
+description: Qoder three-model (DeepSeek-Flash, GLM-5.4, Qwen4-Max) six-route companion extension built on neutral relaypass >= 1.7.1. Enforces explicit reasoning effort (fail-loud; default high, GLM-5.4 locked at high, DeepSeek-Flash max with 1200s hard timeout / Qwen4-Max xhigh on --hard), 6 concurrent slots, per-model max_turns turn brake, tool-level read-only isolation, content gates (--block-secrets/--max-files-changed/--max-diff-lines), anti-self-review + double-fallback conflict circuit breaker, blocking-only fix feedback, warm session re-review with incremental fix diffs, transient network warm-resume retry, one-turn trailer clarification, compact RelayReport handoff, trial telemetry, orphan transcript pruning, and a `reply <run_id>` resume command. Use when dispatching coding, audit, research, frontend, or scientific tasks to local Qoder Chinese models.
 ---
 
 # relaypass-Qoder — 本地 Qoder 三剑客六路由调度 Skill
 
-`relaypass-qoder`（`v0.6.0`）是建立在严格中立 `relaypass >= 1.6.0`（PyPI：`pip install relaypass`，在线文档：https://yoimiya66.github.io/relaypass/ ）之上的独立开源伴生扩展（仓库：https://github.com/YOIMIYA66/relaypass-qoder ，内置配置 `relaypass_qoder/profiles/qoder-cn-flagships.toml`），绝不污染开源 `relaypass` 主仓。自动继承 `relaypass` 的 `.git/config` + `info/exclude` + `assume-unchanged` 哈希门禁、内容门禁（`--block-secrets` / `--max-files-changed` / `--max-diff-lines`）、Snapshot v2（`<= 3` 次 git 调用）、Probe 二进制指纹缓存（`--no-cache` 可绕过）、懒加载适配器注册表（含 `relaypass.adapters` 插件入口）、ignored `--deny` 检出、Windows Job Object 验证进程树清理与 `-P` + `NoDefaultCurrentDirectoryInExePath=1` 防遮蔽启动器；并写入完整通过 `relaypass schema job` 校验的 `job.json`（含 `rounds` / `last_verify` / `last_review` / 去重 `credits_summary`）及实时阶段日志 `events.jsonl`（`relaypass-qoder run --stream-events` 同步向 stderr 输出纯 NDJSON 阶段进度流），可直接用 `relaypass apply`（安全回合 / `--check-overlaps` 重叠预检）/ `relaypass report`（Markdown / 离线单页 HTML5 / SARIF 2.1.0 审计报告）/ `relaypass validate`（静态校验 `.relaypass.toml` / `flow.toml` 与 DAG 环路检查）/ `relaypass stats`（本地耗时/门禁/花费统计，`json|markdown|csv`）/ `relaypass schema`（`.relaypass.toml` / `flow.toml` / `job.json` 纯标准库 Draft 2020-12 JSON Schema）/ `relaypass flows`（检查点查看清理 + `flows graph` + `flows run <file.toml>` 声明式 DAG）/ `relaypass bench`（零积分基准压测）/ `relaypass init`（初始化配置与 MCP 生成器）/ `relaypass watch`（实时终端槽位监控 + `watch --job <run_id>` 阶段追踪）/ `relaypass completions`（Bash/Zsh/PowerShell 动态补全）/ `relaypass mcp`（含 `relaypass_flow_run` + `resources/*` + `prompts/*` + 细粒度阶段进度流）/ `relaypass revert` / `relaypass accept` / `relaypass doctor --fix --state-dir ~/.config/relaypass-qoder/state` 协同收口与体检自愈。`--deny` 是写入与机械门禁屏障，并非工作区内读取屏障；工作区外读取依赖 `qodercli` 的 `dont_ask` 权限策略。
+`relaypass-qoder`（`v0.7.0`）是建立在严格中立 `relaypass >= 1.7.1`（PyPI：`pip install relaypass`，在线文档：https://yoimiya66.github.io/relaypass/ ）之上的独立开源伴生扩展（仓库：https://github.com/YOIMIYA66/relaypass-qoder ，内置配置 `relaypass_qoder/profiles/qoder-cn-flagships.toml`），绝不污染开源 `relaypass` 主仓。自动继承 `relaypass` 的 `.git/config` + `info/exclude` + `assume-unchanged` 哈希门禁、内容门禁（`--block-secrets` / `--max-files-changed` / `--max-diff-lines`）、Snapshot v2（`<= 3` 次 git 调用）、Probe 二进制指纹缓存（`--no-cache` 可绕过）、懒加载适配器注册表（含 `relaypass.adapters` 插件入口）、ignored `--deny` 检出、Windows Job Object 验证进程树清理与 `-P` + `NoDefaultCurrentDirectoryInExePath=1` 防遮蔽启动器；并写入完整通过 `relaypass schema job` 校验的 `job.json`（含 `rounds` / `last_verify` / `last_review` / 去重 `credits_summary`）及实时阶段日志 `events.jsonl`（`relaypass-qoder run --stream-events` 同步向 stderr 输出纯 NDJSON 阶段进度流），可直接用 `relaypass apply`（安全回合 / `--check-overlaps` 重叠预检）/ `relaypass report`（Markdown / 离线单页 HTML5 / SARIF 2.1.0 审计报告）/ `relaypass validate`（静态校验 `.relaypass.toml` / `flow.toml` 与 DAG 环路检查）/ `relaypass stats`（本地耗时/门禁/花费统计，`json|markdown|csv`）/ `relaypass schema`（`.relaypass.toml` / `flow.toml` / `job.json` 纯标准库 Draft 2020-12 JSON Schema）/ `relaypass flows`（检查点查看清理 + `flows graph` + `flows run <file.toml>` 声明式 DAG）/ `relaypass bench`（零积分基准压测）/ `relaypass init`（初始化配置与 MCP 生成器）/ `relaypass watch`（实时终端槽位监控 + `watch --job <run_id>` 阶段追踪）/ `relaypass completions`（Bash/Zsh/PowerShell 动态补全）/ `relaypass mcp`（含 `relaypass_flow_run` + `resources/*` + `prompts/*` + 细粒度阶段进度流）/ `relaypass revert` / `relaypass accept` / `relaypass doctor --fix --state-dir ~/.config/relaypass-qoder/state` 协同收口与体检自愈。基于 `relaypass >= 1.7.1`，还原生继承安全键 `.git/config` 指纹（对并发 worktree 的良性 `[branch "<other>"]` 写入免疫）、`RELAYPASS_MAX_CONCURRENT`、共享 `extract_blocking_findings` / `capture_text_files` / `build_incremental_fix_diff` 原语、`QoderAdapter` 部分超时遥测与 `max_turns` 流式刹车，以及 `relaypass stats` 的 `start` / `reply` 返工遥测。`--deny` 是写入与机械门禁屏障，并非工作区内读取屏障；工作区外读取依赖 `qodercli` 的 `dont_ask` 权限策略。
 
 ## 1. 无歧义六路由匹配决策树（派单顺序）
 
@@ -22,7 +22,7 @@ description: Qoder three-model (DeepSeek-Flash, GLM-5.4, Qwen4-Max) six-route co
     └─ 其余所有现有仓库改动、修 Bug、修漏洞与重构（默认兜底）──────► backend_and_debug
 ```
 
-## 2. 三剑客与冻结路由矩阵（`v0.6.0`）
+## 2. 三剑客与冻结路由矩阵（`v0.7.0`）
 
 仅允许 **`DeepSeek-Flash`**（`0.1x`）、**`GLM-5.4`**（`0.8x`）、**`Qwen4-Max`**（`0.4x`）；已下架高耗时/高倍率模型（`Kimi-K3.1-Pro`、`MiniMax-M4`）及未实测/老代/黑盒档位（`Step-5`、`MiMo-V2.6-Pro`、`DeepSeek-V4-Pro`、`Auto`/`Ultimate` 等），极端难题与双重回退直接交回主控处理。
 
@@ -38,7 +38,7 @@ description: Qoder three-model (DeepSeek-Flash, GLM-5.4, Qwen4-Max) six-route co
 **实测档位约束（Fail-Loud · 默认全 `high`，`GLM-5.4` 锁死 `high`）**：
 - 默认全部显式传 `high`；`GLM-5.4` 锁死 `["high"]`（防 Loop Transformer 开 `max` 触发马拉松长考）；`DeepSeek-Flash` 开放 `["high", "max"]`（加 `--hard` 升 `max`，`medium`/`xhigh` 在本机 `qodercli 1.1.110` 实测静默降为 `null` 已机械禁止）；`Qwen4-Max` 开放 `["high", "xhigh"]`（加 `--reviewer-hard` / `--hard` 升 `xhigh`，`max` 实测静默降为 `null` 已机械禁止）。
 - 任何不支持的档位或 transcript 核验不一致都会直接报错中止（`unsupported_effort` / `effort_downgraded`），严禁静默降级。
-- **实战切片、并发槽与超时最佳实践（`v0.6.0` 基于本机百单遥测与 `qodercli 1.1.110` 实测调优）**：
+- **实战切片、并发槽与超时最佳实践（`v0.7.0` 基于本机百单遥测与 `qodercli 1.1.110` 实测调优）**：
   - **并发槽默认 `max_concurrent = 6`**（支持 `RELAYPASS_QODER_MAX_CONCURRENT` 环境变量覆盖；单仓库多路并发仍建议 ≤ 2–3 路且 `--allow` 严格互斥，多仓库跨项目可安全吃到 6 槽）。
   - **`DeepSeek-Flash` 选档铁律**：日常 90% 任务**默认稳用 `high`**（默认 `900s` 超时 + `max_turns = 80`，足以覆盖多文件改动与测试套件）；仅在碰到复杂状态机或难缠根因 Bug 时再显式加 `--hard` 升 `max`（自动放宽至 `1200s`；超大跨模块任务仍优先 `perf_and_greenfield` 走 `GLM-5.4` `1200s` + `max_turns = 50` 预算闸门防暴走）。
   - 默认超时与轮数闸门：**`GLM-5.4` `1200s` / `max_turns=50`**、**`DeepSeek-Flash` `900s`（`--hard` 自动 `1200s`） / `max_turns=80`**、**`Qwen4-Max` `480s` / `max_turns=45`**（可用 `--max-turns N` 单次覆盖）；写任务单批严控 **≤ 10 个文件**。
@@ -48,10 +48,10 @@ description: Qoder three-model (DeepSeek-Flash, GLM-5.4, Qwen4-Max) six-route co
   - 允许跳过复核的非核心路由同时支持 `--skip-review` 与 `--no-review`（仅在路由 `allow_skip_review=true` 时生效；`scientific_core` / `security_and_review` 仍机械禁止跳过）。
 
 **并发与 `--verify-cmd` 避坑硬规则（实测沉淀）**：
-- **Worktree 与 `git push` 时序铁律**：多路并发（建议 **≤ 2–3 路**且 `--allow` 文件严格互斥）前，先一次性 `git worktree add` 建好全部独立 worktree，再并发启动任务；**绝不在有 `relaypass-qoder` 任务运行时对同一主仓执行 `git worktree add` 或 `git push -u`**（会改写共享 `.git/config` 触发机械门禁失败），所有并发任务结束后再统一推送。
+- **Worktree 与 `git push` 时序最佳实践**：多路并发（建议 **≤ 2–3 路**且 `--allow` 文件严格互斥）前，先一次性 `git worktree add` 建好全部独立 worktree，再并发启动任务，所有任务结束后再统一推送（`relaypass >= 1.7.0` 已升级为共享 `.git/config` 安全键白名单哈希，不再因并发写无关 `[branch "<other>"]` 段误报门禁，但仍避免在任务运行中修改当前分支/安全键配置）。
 - **`--verify-cmd` 预检铁律**：派单前务必确认命令里每个测试文件路径真实存在（防 `pytest` exit 4 诱发返工新建白名单外文件触发 `GATE_FAILED`）；局部白名单任务中若运行 `mypy`，务必附带 `--follow-imports=silent`（避免追踪到白名单外的已有基线错误导致诚实 `BLOCKED`/`NEED_INPUT`）。
 
-## 3. v0.6.0 返工与非交付效率包（Rework & Non-Delivery Efficiency Pack）
+## 3. v0.7.0 返工与非交付效率包（Rework & Non-Delivery Efficiency Pack）
 
 - **仅阻塞项返工**：复核发现按严重度过滤，`P0/P1/P2/BLOCKER/HIGH/MEDIUM` 构成阻塞清单；`P3` 咨询项绝不写入 fix feedback，fix prompt 明确 `Fix ONLY the blocking P0/P1/P2 defects above; do NOT spend turns refactoring or addressing non-blocking P3 advisory suggestions.`。完整 `findings` 仍保留在 `RelayReport` / `job.json`，仅“返工输入”收窄。
 - **暖会话复检（Warm Re-Review）**：同一 reviewer 模型/档位在 fix 后自动恢复上一轮复核会话（`resume`），只发送“阻塞项清单 + fix 摘要 + 增量 fix diff + 复验结果 + 反门柱移动规则”，不再整仓冷启动重审；`review_started` 事件透出 `resuming=true/false`。暖恢复失败（`qoder_session_mismatch` / `qoder_session_invalid` / 可恢复错误）自动同模型冷启动重试一次，不消耗 reviewer fallback。
@@ -60,7 +60,8 @@ description: Qoder three-model (DeepSeek-Flash, GLM-5.4, Qwen4-Max) six-route co
 - **越界门禁明细**：`GATE_FAILED` 的 `error.gate_details` 新增 `in_scope_files` / `out_of_scope_files`，总控可一眼区分白名单内改动与越界文件。
 - **一轮廉价补票（Trailer Clarification）**：复核漏写合法 `REVIEW_VERDICT` 尾部时，用同一 reviewer 会话追加一次只读单回合澄清（job round `kind="review_clarify"`），仅要求补 trailer；若澄清输出 `PASS` 但原复核含任何 P0/P1/P2，仍机械回退 `CHANGES_REQUESTED`（fail-closed）；澄清遭遇可恢复错误或仍无 trailer 时保留原始推断结论，不浪费 fallback。
 - **`reply` 续跑子命令**：`relaypass-qoder reply <run_id> --message "..."` 恢复 job 记录的 executor 原生会话并复用完整 verify/review/fix/finalize 流水线（`completed` 事件 `operation="reply"`）；累计 credits 按会话去重，不重复计费，且严格递增 `round_index` 保留历史轮次产物。
-- **接入 `relaypass v1.6.0` 内容门禁**：`run` 新增 `--block-secrets`（检测新增行高置信度密钥/Token 泄露）、`--max-files-changed N` 与 `--max-diff-lines N`，并持久化进 `job.json` 在 `reply` 续跑时自动继承（纯只读路由传内容门禁直接 `conflicting_args` fail-loud）。
+- **接入 `relaypass v1.7.1` 内容门禁**：`run` 新增 `--block-secrets`（检测新增行高置信度密钥/Token 泄露）、`--max-files-changed N` 与 `--max-diff-lines N`，并持久化进 `job.json` 在 `reply` 续跑时自动继承（纯只读路由传内容门禁直接 `conflicting_args` fail-loud）。
+- **上游 `relaypass >= 1.7.1` 原生复用**：删除重复的阻塞项筛选、文本快照与增量 diff 实现，直接复用上游 `extract_blocking_findings` / `capture_text_files` / `build_incremental_fix_diff`；`QoderAdapter` 原生提供部分超时遥测（`assistant_turns` / `tool_calls` / `last_tool` / `stdout_bytes`）与 `max_turns` 流式刹车，`relaypass stats` 记录 `start` / `reply` 返工遥测。
 
 ## 4. 标准调度命令
 
@@ -70,7 +71,7 @@ relaypass-qoder probe --pretty
 relaypass doctor --state-dir ~/.config/relaypass-qoder/state --backend qoder --pretty
 relaypass probe --backend qoder --no-cache --pretty
 
-# 独立 worktree 补丁安全回合、审计报告（HTML/SARIF）、配置校验、遥测统计、JSON Schema、flow DAG、实时阶段监控、体检自愈与 Shell 补全（relaypass >= 1.6.0）
+# 独立 worktree 补丁安全回合、审计报告（HTML/SARIF）、配置校验、遥测统计、JSON Schema、flow DAG、实时阶段监控、体检自愈与 Shell 补全（relaypass >= 1.7.1）
 relaypass apply --state-dir ~/.config/relaypass-qoder/state --check-overlaps <job_a> <job_b> --pretty
 relaypass apply --state-dir ~/.config/relaypass-qoder/state <job_id> --check --pretty
 relaypass report --state-dir ~/.config/relaypass-qoder/state <run_id> --format html --output report.html
@@ -88,7 +89,7 @@ relaypass bench --runs 3 --format markdown --raw
 # 查看当前六路由、并发槽（max_concurrent=6）与冻结参数
 relaypass-qoder routes --pretty
 
-# 派发常规任务（默认 backend_and_debug + DeepSeek-Flash high，最多 1 轮自动复修；可按需开启 v1.6.0 内容门禁与 --stream-events）
+# 派发常规任务（默认 backend_and_debug + DeepSeek-Flash high，最多 1 轮自动复修；可按需开启 v1.7.1 内容门禁与 --stream-events）
 relaypass-qoder run \
   --cwd "<repo-path>" \
   --task-type backend_and_debug \
@@ -108,7 +109,7 @@ relaypass-qoder reply <run_id> \
   --state-dir ~/.config/relaypass-qoder/state \
   --stream-events
 
-# 查看试运行统计，或联动 relaypass v1.5.0 JobStore 遥测（耗时/p95/门禁/花费）
+# 查看试运行统计，或联动 relaypass v1.7.1 JobStore 遥测（耗时/p95/门禁/花费）
 relaypass-qoder stats --pretty
 relaypass-qoder stats --include-store --days 30 --pretty
 relaypass-qoder stats --store-format markdown --raw --days 30

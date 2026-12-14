@@ -10,7 +10,7 @@
 
 <p>
   <a href="https://github.com/YOIMIYA66/relaypass-qoder/actions/workflows/ci.yml"><img src="https://github.com/YOIMIYA66/relaypass-qoder/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
-  <a href="https://github.com/YOIMIYA66/relaypass"><img src="docs/assets/badges/relaypass-1-6.svg" alt="relaypass >= 1.6.0" height="20" /></a>
+  <a href="https://github.com/YOIMIYA66/relaypass"><img src="docs/assets/badges/relaypass-1-7.svg" alt="relaypass >= 1.7.1" height="20" /></a>
   <img src="docs/assets/badges/qoder-3-models-6-routes.svg" alt="Qoder: 3 Models · 6 Routes" height="20" />
   <img src="docs/assets/badges/python-3-11.svg" alt="Python 3.11+" height="20" />
   <img src="docs/assets/badges/platform-windows-macos-linux.svg" alt="Platforms" height="20" />
@@ -19,7 +19,7 @@
 
 [English](README.md) · **简体中文**
 
-[为什么做 relaypass-qoder](#为什么做-relaypass-qoder) · [三阶段工作流](#三阶段六路由协作与门禁架构) · [三剑客与六路由](#三剑客模型池与六路由矩阵) · [v0.6.0 降本特性](#v060-返修与非交付效率包) · [安装](#安装) · [快速上手](#快速上手) · [退出码](#退出码与-relayreport) · [Agent Skill](skills/relaypass-qoder/SKILL.md)
+[为什么做 relaypass-qoder](#为什么做-relaypass-qoder) · [三阶段工作流](#三阶段六路由协作与门禁架构) · [三剑客与六路由](#三剑客模型池与六路由矩阵) · [v0.7.0 降本特性](#v070-返修与非交付效率包) · [安装](#安装) · [快速上手](#快速上手) · [退出码](#退出码与-relayreport) · [Agent Skill](skills/relaypass-qoder/SKILL.md)
 
 </div>
 
@@ -38,11 +38,11 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>v0.6.0 返修与非交付止血包</strong><br />
+      <strong>v0.7.0 返修与非交付止血包</strong><br />
       Fix 轮严格过滤非阻塞 <code>P3</code> 建议只修 <code>P0–P2</code>；二审通过 <code>--resume</code> 暖复用只读会话仅审增量 fix diff 并禁止移动球门；漏写尾注一轮廉价补票；支持 <code>reply &lt;run_id&gt;</code> 热续跑 <code>NEED_INPUT</code>。
     </td>
     <td width="50%" valign="top">
-      <strong>原生互通 <code>relaypass &gt;= 1.6.0</code> + 6 并发槽</strong><br />
+      <strong>原生互通 <code>relaypass &gt;= 1.7.1</code> + 6 并发槽</strong><br />
       默认 <code>max_concurrent = 6</code>，接入 <code>--block-secrets</code> / <code>--max-files-changed</code> / <code>--max-diff-lines</code> 内容门禁、<code>--stream-events</code> NDJSON 进度流与完整 <code>job.json</code>，直连 <code>relaypass apply</code>、<code>watch --job</code>、<code>report --format sarif</code> 与 <code>revert</code>。
     </td>
   </tr>
@@ -60,7 +60,7 @@
 | **路由与容灾策略** | 每次手工拼参数 | 自行维护 `.relaypass.toml` | **冻结六路由矩阵** + 带着已有改动无缝 Fallback 交棒 + 防自审熔断 |
 | **返修成本控制** | 手工二次发问 | 将整份评审全文喂回自动修复 | **仅阻塞项（`P0–P2`）返修**（剥离 `P3`）、Stage 1 前置 `--verify-cmd`、Fix 重申作用域 |
 | **二审复检效率** | 手动重新全量审阅 | 冷启动零上下文重审 | **暖会话 `--resume` 只读复检**（仅看增量 diff）+ 反门柱移动 + 一轮廉价尾注补票 |
-| **机械安全门禁** | 仅靠交互权限确认 | allow/deny、git/日志哈希门禁、内容门禁 | **完整继承 `relaypass >= 1.6.0` 门禁** + `GATE_FAILED` 输出白名单内外文件明细 |
+| **机械安全门禁** | 仅靠交互权限确认 | allow/deny、git/日志哈希门禁、内容门禁 | **完整继承 `relaypass >= 1.7.1` 门禁** + `GATE_FAILED` 输出白名单内外文件明细 |
 | **遥测与并发槽** | 仅有原始会话 JSONL | `JobStore`（默认 4 槽）+ `stats` | **加锁 `trial_metrics.jsonl` + `JobStore` 双轨统计 + 默认 6 并发槽** |
 
 ---
@@ -87,7 +87,7 @@
 
 | 模型 | 定位 | 默认档位 | `--hard` 档位 | 允许档位 | 默认超时 | 实战说明 |
 | :--- | :--- | :---: | :---: | :--- | :---: | :--- |
-| **`DeepSeek-Flash`** | 日常绝对主力执行 | `high` | `max` | `["high", "max"]` | `600s`（`--hard` 自动 `900s`） | 性价比极高；90% 常规任务默认稳用 `high`，复杂状态机/难缠 Bug 再加 `--hard` |
+| **`DeepSeek-Flash`** | 日常绝对主力执行 | `high` | `max` | `["high", "max"]` | `900s`（`--hard` 自动 `1200s`） | 性价比极高；90% 常规任务默认稳用 `high`，复杂状态机/难缠 Bug 再加 `--hard` |
 | **`GLM-5.4`** | 重度重构、性能、科研与安全审计 | `high` | `high` *(锁死)* | `["high"]` | `1200s` | 严格锁死 `high`，避免长思考触发超时 |
 | **`Qwen4-Max`** | 主力纯只读复核与大仓调研 | `high` | `xhigh` | `["high", "xhigh"]` | `480s` | 审代码稳准省，`--reviewer-hard` 可按需升至 `xhigh` |
 
@@ -125,20 +125,26 @@
 
 ---
 
-## `v0.6.0` 返修与非交付效率包
+## `v0.7.0` 返修与非交付效率包
 
 1. **仅阻塞项返修（过滤 `P3`）** — 自动从复核发现中筛选 `P0`/`P1`/`P2`/`BLOCKER`/`HIGH`/`MEDIUM` 阻塞项喂入 Fix Round，彻底剥离 `P3` 建议防止执行模型浪费轮次大改代码（完整 `findings` 仍保留在 `RelayReport` 供总控参考）。
 2. **暖会话复检（`--resume`）+ 增量 Fix Diff** — 二审复用一审的纯只读原生会话，仅发送纯标准库生成的增量 fix diff（`difflib.unified_diff`）与**反门柱移动规则**（仅允许因未解决的既有阻塞项或本次修复引入的新 `P0`/`P1` 回归打回）；若会话恢复异常，自动同模型冷启动重试一次，不消耗复核回退额度。
 3. **验证命令前置注入 + Fail-Fast 预检** — 自动把 `--verify-cmd` 写入 Stage 1 Prompt 让执行模型先自检再交稿；要求前 1–2 回合先做只读可行性预检避免写完再报 `BLOCKED`；Fix 轮重新声明 `allow`/`deny`/`verify` 边界；`GATE_FAILED` 附带 `error.gate_details.{in_scope_files, out_of_scope_files}` 方便总控秒抢救白名单内成果。
 4. **一轮廉价尾注补票（`review_clarify`）** — 当复核漏写合法 `REVIEW_VERDICT:` 尾注时，沿同一只读会话追问一次仅补 2 行尾注，且仍机械拦截“附带 `P0`–`P2` 阻塞项的矛盾 `PASS`”。
 5. **热续跑子命令（`relaypass-qoder reply <run_id>`）** — 针对 `NEED_INPUT` 或暂停任务沿原 `native_session_id` 续跑并走完完整复验与跨家复核流水线，累计 credits 自动去重、`round_index` 严格递增不覆盖旧轮产物。
-6. **原生吃上 `relaypass >= 1.6.0` 红利** — 透传 `--block-secrets`、`--max-files-changed`、`--max-diff-lines` 内容门禁（并持久化到 `reply` 续跑），默认并发槽升至 `6`，`DeepSeek-Flash --hard` 自动放宽超时至 `900s`。
+6. **原生吃上 `relaypass >= 1.7.1` 红利** — 透传 `--block-secrets`、`--max-files-changed`、`--max-diff-lines` 内容门禁（并持久化到 `reply` 续跑），默认并发槽升至 `6`，`DeepSeek-Flash --hard` 自动放宽超时至 `1200s`。
+7. **上游 `relaypass >= 1.7.1` 原生复用** — 删除重复本地实现，直接继承上游行为：
+   - 安全键 `.git/config` 指纹（对并发的良性 worktree `[branch "<other>"]` 写入免疫）
+   - `RELAYPASS_MAX_CONCURRENT` 支持
+   - 共享上游 `extract_blocking_findings` / `capture_text_files` / `build_incremental_fix_diff` 原语
+   - 原生 `QoderAdapter` 部分超时遥测（`assistant_turns` / `tool_calls` / `last_tool` / `stdout_bytes`）与 `max_turns` 流式刹车
+   - `relaypass stats` 的 `start` / `reply` 返工遥测
 
 ---
 
 ## 安装
 
-环境要求：Python `>= 3.11`、[`relaypass >= 1.6.0`](https://pypi.org/project/relaypass/) 与本机已登录的 `qodercli`。
+环境要求：Python `>= 3.11`、[`relaypass >= 1.7.1`](https://pypi.org/project/relaypass/) 与本机已登录的 `qodercli`。
 
 ### 方式一：直接从 GitHub 安装（推荐）
 
@@ -212,7 +218,7 @@ relaypass-qoder stats --store-format markdown --raw --days 30
 relaypass-qoder prune --keep-last 20 --dry-run --pretty
 ```
 
-### 联动中立 `relaypass >= 1.6.0` 工具链
+### 联动中立 `relaypass >= 1.7.1` 工具链
 
 `relaypass-qoder` 写入的 `job.json` 与 `events.jsonl` 完全符合 `relaypass schema job`，可直接调用主仓全部监控、报告与回滚命令：
 

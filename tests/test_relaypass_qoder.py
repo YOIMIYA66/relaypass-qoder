@@ -2987,4 +2987,14 @@ def test_partial_stream_telemetry_parses_nested_qoder_tool_use_blocks(tmp_path: 
     assert _is_resumable_network_error(false_positive_exc) is None
 
 
+def test_v070_reuses_upstream_relaypass_171_primitives():
+    from relaypass.core import extract_blocking_findings
+    from relaypass.runner_rereview import build_incremental_fix_diff, capture_text_files
 
+    import relaypass_qoder
+    from relaypass_qoder import router
+
+    assert relaypass_qoder.__version__ == "0.7.0"
+    assert router._blocking_findings is extract_blocking_findings
+    assert router._capture_text_files is capture_text_files
+    assert router._build_incremental_fix_diff is build_incremental_fix_diff

@@ -10,7 +10,7 @@ Route coding, audit, research, frontend, and scientific tasks across three empir
 
 <p>
   <a href="https://github.com/YOIMIYA66/relaypass-qoder/actions/workflows/ci.yml"><img src="https://github.com/YOIMIYA66/relaypass-qoder/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
-  <a href="https://github.com/YOIMIYA66/relaypass"><img src="docs/assets/badges/relaypass-1-6.svg" alt="relaypass >= 1.6.0" height="20" /></a>
+  <a href="https://github.com/YOIMIYA66/relaypass"><img src="docs/assets/badges/relaypass-1-7.svg" alt="relaypass >= 1.7.1" height="20" /></a>
   <img src="docs/assets/badges/qoder-3-models-6-routes.svg" alt="Qoder: 3 Models · 6 Routes" height="20" />
   <img src="docs/assets/badges/python-3-11.svg" alt="Python 3.11+" height="20" />
   <img src="docs/assets/badges/platform-windows-macos-linux.svg" alt="Platforms" height="20" />
@@ -19,7 +19,7 @@ Route coding, audit, research, frontend, and scientific tasks across three empir
 
 **English** · [简体中文](README.zh-CN.md)
 
-[Why relaypass-qoder](#why-relaypass-qoder) · [Workflow](#three-stage-six-route-workflow) · [Models & Routes](#three-model-pool--six-route-matrix) · [v0.6.0 Efficiency](#v060-rework--non-delivery-efficiency-pack) · [Install](#installation) · [Quickstart](#quickstart) · [Exit Codes](#exit-codes) · [Agent Skill](skills/relaypass-qoder/SKILL.md)
+[Why relaypass-qoder](#why-relaypass-qoder) · [Workflow](#three-stage-six-route-workflow) · [Models & Routes](#three-model-pool--six-route-matrix) · [v0.7.0 Efficiency](#v070-rework--non-delivery-efficiency-pack) · [Install](#installation) · [Quickstart](#quickstart) · [Exit Codes](#exit-codes) · [Agent Skill](skills/relaypass-qoder/SKILL.md)
 
 </div>
 
@@ -38,11 +38,11 @@ Route coding, audit, research, frontend, and scientific tasks across three empir
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>v0.6.0 Rework &amp; Non-Delivery Efficiency Pack</strong><br />
+      <strong>v0.7.0 Rework &amp; Non-Delivery Efficiency Pack</strong><br />
       Strips advisory <code>P3</code> notes out of fix rounds, warms Stage 2 re-review via <code>--resume</code> with an incremental fix diff and anti-goalpost-shifting rules, recovers missing trailers in one cheap turn, and resumes <code>NEED_INPUT</code> jobs via <code>reply &lt;run_id&gt;</code>.
     </td>
     <td width="50%" valign="top">
-      <strong>Native <code>relaypass &gt;= 1.6.0</code> Interop &amp; 6 Slots</strong><br />
+      <strong>Native <code>relaypass &gt;= 1.7.1</code> Interop &amp; 6 Slots</strong><br />
       Ships with <code>max_concurrent = 6</code>, content gates (<code>--block-secrets</code>, <code>--max-files-changed</code>, <code>--max-diff-lines</code>), NDJSON <code>--stream-events</code>, and schema-valid <code>job.json</code> directly readable by <code>relaypass apply</code>, <code>watch --job</code>, <code>report --format sarif</code>, and <code>revert</code>.
     </td>
   </tr>
@@ -60,7 +60,7 @@ Route coding, audit, research, frontend, and scientific tasks across three empir
 | **Route & Fallback Matrix** | Manual per-run flags | User-defined `.relaypass.toml` profiles | **Frozen 6-route decision matrix** with automatic partial-edit fallback handoff & anti-self-review breaker |
 | **Fix Round Cost Control** | Manual re-prompting | Feeds full review output into auto-fix | **Blocking-only (`P0–P2`) fix feedback** (strips `P3` bloat), pre-injected `--verify-cmd`, restated scope rules |
 | **Re-Review Efficiency** | Full manual re-audit | Cold-start zero-context re-review | **Warm `--resume` read-only re-review** on incremental fix diff + anti-goalpost-shifting + 1-turn trailer clarify |
-| **Mechanical Safety Gates** | CLI permission prompts only | Allow/deny globs, git/audit hash gates, content gates | **Inherits all `relaypass >= 1.6.0` gates** + `in_scope_files` / `out_of_scope_files` gate failure breakdown |
+| **Mechanical Safety Gates** | CLI permission prompts only | Allow/deny globs, git/audit hash gates, content gates | **Inherits all `relaypass >= 1.7.1` gates** + `in_scope_files` / `out_of_scope_files` gate failure breakdown |
 | **Telemetry & Multi-Slot Run** | Raw session JSONL only | `JobStore` (`max_concurrent=4` default) + `stats` | **Locked `trial_metrics.jsonl` + `JobStore` parity + 6 default concurrent slots** |
 
 ---
@@ -87,7 +87,7 @@ Route coding, audit, research, frontend, and scientific tasks across three empir
 
 | Model | Role | Default Effort | `--hard` Effort | Supported Efforts | Timeout | Notes |
 | :--- | :--- | :---: | :---: | :--- | :---: | :--- |
-| **`DeepSeek-Flash`** | Daily primary executor | `high` | `max` | `["high", "max"]` | `600s` (`900s` on `--hard`) | Best daily value; default `high` handles 90% of scoped tasks cleanly; use `--hard` for complex state machines/bugs |
+| **`DeepSeek-Flash`** | Daily primary executor | `high` | `max` | `["high", "max"]` | `900s` (`1200s` on `--hard`) | Best daily value; default `high` handles 90% of scoped tasks cleanly; use `--hard` for complex state machines/bugs |
 | **`GLM-5.4`** | Heavy refactor, greenfield, audit & scientific core | `high` | `high` *(locked)* | `["high"]` | `1200s` | Strictly locked to `high` to prevent marathon-thinking stalls |
 | **`Qwen4-Max`** | Primary read-only reviewer & spec explorer | `high` | `xhigh` | `["high", "xhigh"]` | `480s` | Fast, disciplined read-only cross-family review (`--reviewer-hard` promotes to `xhigh`) |
 
@@ -125,20 +125,26 @@ Does the task modify repository files?
 
 ---
 
-## `v0.6.0` Rework & Non-Delivery Efficiency Pack
+## `v0.7.0` Rework & Non-Delivery Efficiency Pack
 
 1. **Blocking-Only Fix Feedback** — Filters `Fix Round` prompts strictly to `P0`/`P1`/`P2`/`BLOCKER`/`HIGH`/`MEDIUM` findings and strips non-blocking `P3` advisories so executors stop burning turns refactoring optional nitpicks (full findings remain preserved in `RelayReport`).
 2. **Warm Stage 2 Re-Review (`--resume`) + Incremental Fix Diff** — Resumes the Stage 2 reviewer's read-only native session with only the pure-stdlib incremental fix diff (`difflib.unified_diff`) and an explicit **anti-goalpost-shifting** rule (re-review may only reject unresolved prior blocking items or new `P0`/`P1` regressions). Automatically degrades once to a cold review on session errors without consuming reviewer fallback.
 3. **Pre-Injected `--verify-cmd` & Fail-Fast Preflight** — Injects `--verify-cmd` into Stage 1 prompts, instructs executors to verify `--allow` coverage and spec clarity before editing, restates scope boundaries in fix rounds, and reports `error.gate_details.{in_scope_files, out_of_scope_files}` on `GATE_FAILED`.
 4. **One-Turn Trailer Clarification (`review_clarify`)** — When a reviewer omits a valid `REVIEW_VERDICT:` trailer, runs one cheap read-only clarification turn on the same session while still mechanically blocking contradictory `PASS` verdicts with `P0`–`P2` findings.
 5. **Warm Session Resume (`relaypass-qoder reply <run_id>`)** — Continues `NEED_INPUT` / paused jobs in their recorded native session with cumulative credit deduplication and strictly incrementing `round_index` artifacts.
-6. **`relaypass >= 1.6.0` Content Gates & 6 Slots** — Exposes `--block-secrets`, `--max-files-changed`, and `--max-diff-lines` (persisted across `reply`), raises default `max_concurrent` to `6`, and auto-widens `DeepSeek-Flash --hard` timeout to `900s`.
+6. **`relaypass >= 1.7.1` Content Gates & 6 Slots** — Exposes `--block-secrets`, `--max-files-changed`, and `--max-diff-lines` (persisted across `reply`), raises default `max_concurrent` to `6`, and auto-widens `DeepSeek-Flash --hard` timeout to `1200s`.
+7. **Native `relaypass >= 1.7.1` Upstream Reuse** — Removes duplicated local implementations and inherits upstream behavior directly:
+   - Security-key `.git/config` fingerprinting (immune to benign concurrent worktree `[branch "<other>"]` writes)
+   - `RELAYPASS_MAX_CONCURRENT` support
+   - Shared `extract_blocking_findings` / `capture_text_files` / `build_incremental_fix_diff` primitives
+   - Native `QoderAdapter` partial timeout telemetry (`assistant_turns` / `tool_calls` / `last_tool` / `stdout_bytes`) and `max_turns` streaming brake
+   - `relaypass stats` `start` / `reply` rework telemetry
 
 ---
 
 ## Installation
 
-Requires Python `>= 3.11`, [`relaypass >= 1.6.0`](https://pypi.org/project/relaypass/), and a local authenticated `qodercli` binary.
+Requires Python `>= 3.11`, [`relaypass >= 1.7.1`](https://pypi.org/project/relaypass/), and a local authenticated `qodercli` binary.
 
 ### Option 1: Install Directly from GitHub (Recommended)
 
@@ -212,7 +218,7 @@ relaypass-qoder stats --store-format markdown --raw --days 30
 relaypass-qoder prune --keep-last 20 --dry-run --pretty
 ```
 
-### Companion `relaypass >= 1.6.0` Commands
+### Companion `relaypass >= 1.7.1` Commands
 
 Because `relaypass-qoder` writes schema-valid `job.json` and `events.jsonl` into `~/.config/relaypass-qoder/state`, all neutral `relaypass` inspection and recovery commands work directly against it:
 
