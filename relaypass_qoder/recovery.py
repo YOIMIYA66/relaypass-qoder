@@ -16,7 +16,7 @@ from relaypass.core import RelayError, RoundResult
 
 from .config import resolve_effort_strict
 from .reporting import record_failed_round
-from .telemetry import _read_transcript_context_window
+from .telemetry import _is_number, _read_transcript_context_window
 
 if TYPE_CHECKING:
     from .context import RunContext
@@ -257,6 +257,38 @@ def _verify_effort_post_round(result: RoundResult, requested_effort: str) -> Non
             )
 
 
+def verify_round_effort(
+    ctx: RunContext,
+    *,
+    result: RoundResult,
+    requested_effort: str,
+    round_dir: Path,
+    round_index: int,
+    prompt: str,
+    resume_session_id: str | None = None,
+) -> None:
+    try:
+        ctx.ledger.verify_accounted_effort(result, requested_effort)
+    except RelayError as exc:
+        raw_delta = ctx.ledger.attempts[-1].get("delta_credits") if ctx.ledger.attempts else None
+        delta = float(raw_delta) if _is_number(raw_delta) else None
+        record_failed_round(
+            ctx,
+            round_dir,
+            round_index=round_index,
+            model=result.model,
+            effort=result.effort or requested_effort,
+            role=result.role,
+            prompt=prompt,
+            exc=exc,
+            delta_credits=delta,
+            duration_ms=result.duration_ms,
+            resume_session_id=result.native_session_id or resume_session_id,
+            result=result,
+        )
+        raise
+
+
 def run_round_resilient(
     ctx: RunContext,
     *,
@@ -312,6 +344,7 @@ def run_round_resilient(
         )
         resume_sid = _is_resumable_network_error(enriched)
         if resume_sid is not None:
+            _record_failure(enriched, delta, started, round_dir)
             ctx.progress(
                 f"{label}: transient network drop ({enriched.code}); warm-resuming session {resume_sid[:8]} once...",
             )

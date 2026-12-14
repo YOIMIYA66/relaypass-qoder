@@ -162,7 +162,7 @@ Does the task modify repository files?
 ```json
 {
   "run_id": "qoder-backend_and_debu-20261214_100537Z-3bd39e",
-  "version": "0.7.6",
+  "version": "0.7.7",
   "task_type": "backend_and_debug",
   "status": "READY_FOR_COORDINATOR",
   "review_status": "PASS",

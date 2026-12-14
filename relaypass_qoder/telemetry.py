@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, TypeGuard
 
@@ -177,6 +178,11 @@ def _incremental_credits(
     return round(value, 6)
 
 
+def _sum_known_credits(values: Iterable[Any]) -> float | None:
+    known = [float(v) for v in values if _is_number(v)]
+    return round(sum(known), 6) if known else None
+
+
 def _error_credits(exc: RelayError) -> float | None:
     parsed = (exc.details or {}).get("parsed")
     if isinstance(parsed, dict) and _is_number(parsed.get("credits")):
@@ -191,11 +197,13 @@ def _append_trial_metric(log_path: Path, report: dict[str, Any]) -> None:
     exec_credits = float(exec_info["credits"]) if _is_number(exec_info.get("credits")) else None
     rev_credits = float(rev_info["credits"]) if _is_number(rev_info.get("credits")) else None
     failed_credits = float(report["failed_credits"]) if _is_number(report.get("failed_credits")) else None
-    total_credits = (
-        round((exec_credits or 0.0) + (rev_credits or 0.0) + (failed_credits or 0.0), 6)
-        if (exec_credits is not None or rev_credits is not None or failed_credits is not None)
-        else None
-    )
+    attempts = list(report.get("attempts") or [])
+    if attempts:
+        total_credits = _sum_known_credits(
+            a.get("delta_credits") for a in attempts if isinstance(a, dict)
+        )
+    else:
+        total_credits = _sum_known_credits((exec_credits, rev_credits, failed_credits))
     record = {
         "timestamp": utc_now(),
         "version": __version__,
@@ -215,7 +223,7 @@ def _append_trial_metric(log_path: Path, report: dict[str, Any]) -> None:
         "total_credits": total_credits,
         "failed_credits": failed_credits,
         "failed_duration_ms": int(report.get("failed_duration_ms") or 0),
-        "attempts": list(report.get("attempts") or []),
+        "attempts": attempts,
         "permission_denials_count": int(report.get("permission_denials_count") or 0),
         "unaccounted_timeout_rounds": int(report.get("unaccounted_timeout_rounds") or 0),
         "first_pass_ok": bool(report["first_pass_ok"]),

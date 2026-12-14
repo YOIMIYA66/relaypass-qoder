@@ -28,6 +28,7 @@ from .recovery import (
     SESSION_RESUME_CODES,
     _raise_deferred_effort_error,
     run_round_resilient,
+    verify_round_effort,
 )
 from .reporting import (
     _blocking_findings,
@@ -295,7 +296,15 @@ def _run_trailer_clarification(
             max_model_request_retries=ctx.calls.max_model_request_retries,
             **clar_kwargs,
         )
-        ctx.ledger.verify_accounted_effort(clar_res, reff)
+        verify_round_effort(
+            ctx,
+            result=clar_res,
+            requested_effort=reff,
+            round_dir=clar_dir,
+            round_index=ctx.round_seq,
+            prompt=clar_prompt,
+            resume_session_id=res.native_session_id,
+        )
         clar_response_path = _save_round_files(clar_dir, clar_prompt, clar_res)
         after_clar = capture_snapshot(ctx.exec_cwd, audit_logs=ctx.audit_list, deny_globs=ctx.deny_list)
         stage2_peer_globs.update(ctx.store.peer_worker_allow_globs(ctx.rid, cwd=ctx.exec_cwd))
@@ -459,7 +468,15 @@ def _accept_review(
     ctx: RunContext, inputs: _ReviewInputs, session: _ReviewSession, rmodel: str, reff: str,
     is_fb: bool, res: RoundResult, rdir: Path, rev_prompt: str,
 ) -> _Reviewed | dict[str, Any]:
-    ctx.ledger.verify_accounted_effort(res, reff)
+    verify_round_effort(
+        ctx,
+        result=res,
+        requested_effort=reff,
+        round_dir=rdir,
+        round_index=ctx.round_seq,
+        prompt=rev_prompt,
+        resume_session_id=session.sid,
+    )
     saved_reviewer_path = _save_round_files(rdir, rev_prompt, res)
     ctx.reviewer_log = saved_reviewer_path
     after_rev = capture_snapshot(ctx.exec_cwd, audit_logs=ctx.audit_list, deny_globs=ctx.deny_list)
@@ -504,6 +521,11 @@ def _accept_review(
             findings=list(rev_gate.violations),
             error_info={"code": "readonly_violation", "message": "; ".join(rev_gate.violations)},
         )
+    ctx.reviewer_meta = next_reviewer_meta
+    ctx.active_review_status = parsed_rev_now["verdict"]
+    ctx.active_findings = list(parsed_rev_now["findings"])
+    ctx.active_review_summary = parsed_rev_now["summary"]
+    ctx.active_inferred_verdict = bool(parsed_rev_now["inferred"])
     session.sid = res.native_session_id or session.sid
     session.model = rmodel
     session.effort = reff

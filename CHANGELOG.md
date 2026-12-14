@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 Each released section uses `## [X.Y.Z] - YYYY-MM-DD — <Short Theme>` with a `### Highlights` subsection. `.github/workflows/release.yml` extracts the title (`vX.Y.Z — <Short Theme>`) and promotes `### ` headings to `## ` automatically when generating GitHub Release notes.
 
+## [0.7.7] - 2026-12-14 — Credit Accounting Consistency & Stale Patch Cleanup
+
+### Highlights
+- **Consistent Credit Accounting Across Abnormal Clarification, Effort Failures, Network Retries & Multi-Reply**:
+  - Persist completed Stage 2 Reviewer metadata (`reviewer_meta` and active review state) immediately after the read-only gate passes and before trailer clarification runs so a non-recoverable clarification failure (such as `effort_unverified`) never drops completed Reviewer credits from `trial_metrics.jsonl`.
+  - Record effort-verification failures (`effort_unverified` / `effort_downgraded`) across Stage 1, Fix, Reviewer, and Clarification via a shared `verify_round_effort()` helper into `job.json["rounds"]` and `credits_summary` while preserving `RoundResult` metadata and unknown (`None`) credit semantics.
+  - Record interrupted mid-run resumable network drops before warm-resuming into `retry_resume` so partial spent credits reconcile across `attempts`, `job.json["credits_summary"]`, and `trial_metrics.jsonl`.
+  - Unify per-run `trial_metrics.jsonl` `total_credits` summation over `attempts` incremental deltas (preserving `None` when no numeric credits exist), cleanly separating single-run incremental credits from multi-`reply` cumulative task totals in `job.json["credits_summary"]`.
+- **Clean Stale `changes.patch` When Final Workspace Diff Is Empty**:
+  - Synchronize `<run_dir>/changes.patch` in both `finalize_report()` and `handle_unhandled_exception()`: when a `reply` restores previously edited files back to baseline (`touched_files=[]` / `patch_path=None`), remove the stale current `changes.patch` without touching historical `rounds/round_XX/` artifacts or sibling jobs, and avoid carrying stale `job_record["touched_files"]` into unhandled-error gate evaluation.
+
 ## [0.7.6] - 2026-12-14 — Internal Architecture Refactoring, macOS CI & Real CLI Smoke Tests
 
 ### Highlights

@@ -18,6 +18,7 @@ from .recovery import (
     RECOVERABLE_FALLBACK_CODES,
     _raise_deferred_effort_error,
     run_round_resilient,
+    verify_round_effort,
 )
 from .reporting import (
     _gate_error_info,
@@ -127,7 +128,15 @@ def run_stage1_executor(ctx: RunContext) -> dict[str, Any] | None:
                 max_output_tokens=ctx.calls.max_output_tokens,
                 max_model_request_retries=ctx.calls.max_model_request_retries,
             )
-            ctx.ledger.verify_accounted_effort(res, cand_eff)
+            verify_round_effort(
+                ctx,
+                result=res,
+                requested_effort=cand_eff,
+                round_dir=rdir,
+                round_index=ctx.round_seq,
+                prompt=prompt,
+                resume_session_id=resume_sid,
+            )
             saved_response_path = _save_round_files(rdir, prompt, res)
             ctx.executor_log = saved_response_path
             after_round = capture_snapshot(ctx.exec_cwd, audit_logs=ctx.audit_list, deny_globs=ctx.deny_list)
@@ -355,7 +364,15 @@ def run_fix_round(
             inferred_verdict=ctx.active_inferred_verdict,
             error_info=exc.to_dict(),
         )
-    ctx.ledger.verify_accounted_effort(res, ctx.actual_executor_effort)
+    verify_round_effort(
+        ctx,
+        result=res,
+        requested_effort=ctx.actual_executor_effort,
+        round_dir=rdir,
+        round_index=ctx.round_seq,
+        prompt=fix_prompt,
+        resume_session_id=ctx.actual_executor_sid,
+    )
     saved_fix_response_path = _save_round_files(rdir, fix_prompt, res)
     ctx.executor_log = saved_fix_response_path
     after_fix = capture_snapshot(ctx.exec_cwd, audit_logs=ctx.audit_list, deny_globs=ctx.deny_list)
