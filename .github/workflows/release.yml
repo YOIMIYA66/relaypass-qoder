@@ -1,0 +1,273 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "SemVer tag to release (e.g. v0.7.5)"
+        required: true
+        type: string
+      title:
+        description: "Optional release title override (defaults to CHANGELOG.md 'vX.Y.Z — <Theme>')"
+        required: false
+        type: string
+        default: ""
+      draft:
+        description: "Draft state: 'auto' creates Draft on new releases and preserves existing state on edit_existing"
+        type: choice
+        options: ["auto", "true", "false"]
+        default: "auto"
+      prerelease:
+        description: "Pre-release state: 'auto' detects from tag when creating and preserves existing state on edit_existing"
+        type: choice
+        options: ["auto", "true", "false"]
+        default: "auto"
+      edit_existing:
+        description: "Update an existing GitHub Release title/notes/assets instead of failing"
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.event_name == 'push' || inputs.edit_existing != true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Check out requested tag on workflow_dispatch
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/$INPUT_TAG" >/dev/null; then
+            git checkout --detach "refs/tags/$INPUT_TAG"
+          fi
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install verification tools and package
+        run: |
+          python -m pip install --upgrade pip ruff mypy pytest
+          python -m pip install -e .
+      - name: Verify release tag matches __version__ and CHANGELOG.md
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="$REF_NAME"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then TAG="$INPUT_TAG"; fi
+          python -B -X utf8 scripts/release_notes.py --tag "$TAG" --repo "$REPO" --check-version --json >/dev/null
+      - name: Run Ruff and mypy
+        run: |
+          ruff check relaypass_qoder tests scripts
+          python -B -X utf8 -m mypy --ignore-missing-imports relaypass_qoder
+      - name: Run full test suite
+        run: python -B -X utf8 -m pytest -q --tb=line
+      - name: Non-editable wheel install smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/rp-qoder-release-smoke"
+          VENV="$RUNNER_TEMP/rp-qoder-release-smoke"
+          "$VENV/bin/python" -m pip install --upgrade pip
+          "$VENV/bin/python" -m pip install .
+          "$VENV/bin/relaypass-qoder" --version
+          "$VENV/bin/relaypass-qoder" routes >/dev/null
+
+  build:
+    needs: verify
+    if: ${{ !cancelled() && (needs.verify.result == 'success' || needs.verify.result == 'skipped') && !(github.event_name == 'workflow_dispatch' && inputs.edit_existing == true) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Check out requested tag on workflow_dispatch
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/$INPUT_TAG" >/dev/null; then
+            git checkout --detach "refs/tags/$INPUT_TAG"
+          fi
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install build tools
+        run: python -m pip install --upgrade pip build twine
+      - name: Build wheel and sdist
+        run: python -m build
+      - name: Verify packaged data files and metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -c "import glob, zipfile; wheels = glob.glob('dist/*.whl'); sdists = glob.glob('dist/*.tar.gz'); assert len(wheels) == 1 and len(sdists) == 1; names = set(zipfile.ZipFile(wheels[0]).namelist()); required = {'relaypass_qoder/profiles/qoder-cn-flagships.toml', 'relaypass_qoder/prompts/executor.md', 'relaypass_qoder/prompts/reviewer.md'}; assert required <= names, f'missing {required - names}'"
+          python -m twine check --strict dist/*
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.tar.gz *.whl | sort -k2 > SHA256SUMS.txt
+      - name: Upload release distributions
+        uses: actions/upload-artifact@v5
+        with:
+          name: release-dist
+          path: dist/
+          retention-days: 7
+
+  release:
+    needs: [verify, build]
+    if: ${{ !cancelled() && (needs.verify.result == 'success' || needs.verify.result == 'skipped') && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Download release distributions
+        if: needs.build.result == 'success'
+        uses: actions/download-artifact@v5
+        with:
+          name: release-dist
+          path: dist/
+      - name: Create or update GitHub Release from CHANGELOG.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_DIST: ${{ needs.build.result == 'success' }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_TITLE: ${{ inputs.title }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_EDIT_EXISTING: ${{ inputs.edit_existing }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import subprocess
+          import sys
+
+          event = os.environ["EVENT_NAME"]
+          is_dispatch = event == "workflow_dispatch"
+          tag = (os.environ["REF_NAME"] if event == "push" else os.environ["INPUT_TAG"]).strip()
+          edit_existing = is_dispatch and os.environ.get("INPUT_EDIT_EXISTING") == "true"
+          title_override = os.environ.get("INPUT_TITLE", "").strip() if is_dispatch else ""
+          repo = os.environ["REPO"]
+
+          def tri_state(name: str) -> str | None:
+              val = os.environ.get(name, "").strip().lower()
+              return None if val in ("", "auto") else val
+
+          def ref_exists(ref: str) -> bool:
+              return subprocess.run(
+                  ["git", "rev-parse", "-q", "--verify", ref],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              ).returncode == 0
+
+          if is_dispatch and not edit_existing and ref_exists(f"refs/tags/{tag}"):
+              tag_commit = subprocess.check_output(["git", "rev-list", "-n", "1", f"refs/tags/{tag}"], text=True).strip()
+              head_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+              if tag_commit != head_commit:
+                  sys.exit(
+                      f"Tag {tag} points to {tag_commit} but HEAD is {head_commit}; "
+                      "refusing to create release from a different commit."
+                  )
+
+          out_title = pathlib.Path(os.environ["RUNNER_TEMP"]) / f"release-title-{tag}.txt"
+          out_body = pathlib.Path(os.environ["RUNNER_TEMP"]) / f"release-notes-{tag}.md"
+          gen_cmd = [
+              sys.executable,
+              "scripts/release_notes.py",
+              "--tag",
+              tag,
+              "--repo",
+              repo,
+              "--out-title",
+              str(out_title),
+              "--out-body",
+              str(out_body),
+          ]
+          if not edit_existing:
+              gen_cmd.append("--check-version")
+          if title_override:
+              gen_cmd += ["--title", title_override]
+          subprocess.run(gen_cmd, check=True)
+          title = out_title.read_text(encoding="utf-8").strip()
+
+          assets: list[str] = []
+          if os.environ.get("HAS_DIST") == "true":
+              dist = pathlib.Path("dist")
+              assets = [
+                  str(p)
+                  for pat in ("*.whl", "*.tar.gz", "SHA256SUMS.txt")
+                  for p in sorted(dist.glob(pat))
+              ]
+
+          exists = subprocess.run(
+              ["gh", "release", "view", tag],
+              stdout=subprocess.DEVNULL,
+              stderr=subprocess.DEVNULL,
+          ).returncode == 0
+
+          if edit_existing:
+              draft = tri_state("INPUT_DRAFT")
+              prerelease = tri_state("INPUT_PRERELEASE")
+              if not exists:
+                  sys.exit(f"Release {tag} does not exist; re-run with edit_existing=false to create it.")
+              cmd = ["gh", "release", "edit", tag, "--title", title, "--notes-file", str(out_body)]
+              if draft is not None:
+                  cmd.append(f"--draft={draft}")
+              if prerelease is not None:
+                  cmd.append(f"--prerelease={prerelease}")
+              subprocess.run(cmd, check=True)
+              if assets:
+                  subprocess.run(["gh", "release", "upload", tag, *assets, "--clobber"], check=True)
+          else:
+              if exists:
+                  sys.exit(f"Release {tag} already exists; re-run with edit_existing=true to update it.")
+              # Default to Draft on tag push and workflow_dispatch(draft=auto) so a human reviews before publishing.
+              draft_choice = tri_state("INPUT_DRAFT") if is_dispatch else "true"
+              draft_bool = True if draft_choice is None else draft_choice == "true"
+              pre_choice = tri_state("INPUT_PRERELEASE") if is_dispatch else None
+              pre_bool = ("-" in tag[1:]) if pre_choice is None else pre_choice == "true"
+              cmd = ["gh", "release", "create", tag, "--title", title, "--notes-file", str(out_body)]
+              if not ref_exists(f"refs/tags/{tag}"):
+                  cmd += ["--target", os.environ["TARGET_SHA"]]
+              if draft_bool:
+                  cmd.append("--draft")
+              if pre_bool:
+                  cmd.append("--prerelease")
+              cmd += assets
+              subprocess.run(cmd, check=True)
+          PY
