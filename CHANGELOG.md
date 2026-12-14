@@ -10,7 +10,7 @@ Each released section uses `## [X.Y.Z] - YYYY-MM-DD — <Short Theme>` with a `#
 
 ### Highlights
 - **Bounded Internal Refactoring of `router.py` (Behavior-Preserving)**: Split the monolithic 3,657-line `router.py` (2,236-line `run_task()` with 17 `nonlocal` variables) across 9 acyclic, single-responsibility modules in three independently verified phases while preserving all CLI contracts, exit codes, prompts, JSON schemas, routing/fallback policies, and backward-compatible re-exports in `relaypass_qoder.router`:
-  - `context.py` (`RunContext`, git/worktree isolation, and job initialization; zero `nonlocal` or `locals()` remaining in `router.py`)
+  - `context.py` (`RunContext`, frozen `InvocationPolicy`, per-run `AttemptLedger`, git/worktree isolation, and job initialization; zero `nonlocal` or `locals()` remaining in `router.py`)
   - `executor.py` (Stage 1 execution, fallback handoff, and Fix Round)
   - `reviewer.py` (verdict/findings parsing, Stage 2 independent cross-review, warm re-review, trailer clarification, P3/LOW triage, and double-fallback conflict circuit breaker)
   - `verification.py` (local verify commands, post-verify workspace sync & gate precedence, and terminal gate evaluation)
@@ -18,8 +18,8 @@ Each released section uses `## [X.Y.Z] - YYYY-MM-DD — <Short Theme>` with a `#
   - `telemetry.py` (credits, permission denials, partial stream telemetry, transcript `contextWindow`, and `load_trial_stats`)
   - `reporting.py` (blocking-priority findings cap, round/failed-round persistence, `finalize_report`, and unhandled-exception cleanup)
   - `prompt_builder.py` (centralized prompt templates, diff truncation formatting, and external brief path detection)
-  - `router.py` slimmed to 586 lines (`run_task()` 312 lines, zero nested workflow functions).
-- **macOS CI Matrix & End-to-End Real CLI Smoke Tests**: Added `macos-latest` (Python 3.11–3.13) alongside Ubuntu and Windows in `.github/workflows/ci.yml`, upgraded the non-editable wheel smoke step on all three OSes to exercise the installed `relaypass-qoder` console script end-to-end (`--version`, `routes`, `ops`, `run` with a cross-platform `qodercli` stream-json + transcript shim, `stats`, `prune --dry-run`), and added `tests/test_cli_smoke.py` covering real subprocess `run`/`reply`/`ops`/`stats`/`prune`, pre-review verify-failure fix-round recovery, and refactoring architecture invariants.
+  - `router.py` coordinates the stages without nested workflow functions.
+- **macOS CI Matrix & End-to-End Real CLI Smoke Tests**: Added `macos-latest` (Python 3.11–3.13) alongside Ubuntu and Windows in `.github/workflows/ci.yml`, upgraded the non-editable wheel smoke step on all three OSes to exercise the installed `relaypass-qoder` console script end-to-end (`--version`, `routes`, `ops`, `run` with a cross-platform `qodercli` stream-json + transcript shim, `stats`, `prune --dry-run`), and reused `tests/test_cli_smoke.py` for both source and installed runs covering real subprocess `run`/`reply`/`ops`/`stats`/`prune`, pre-review verify-failure fix-round recovery, and refactoring architecture invariants.
 
 ## [0.7.5] - 2026-12-14 — Findings Preservation, Post-Verify Gate Sync & Lifecycle Pruning
 
