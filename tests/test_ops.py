@@ -192,3 +192,16 @@ def test_cli_ops_read_outline_and_verify_subcommands(tmp_path: Path, capsys: pyt
     out_verify = capsys.readouterr().out
     assert rc_verify == 0
     assert "hi ok" in out_verify
+
+
+def test_run_verify_injects_pythonpath_for_flat_layout_python_repo(tmp_path: Path):
+    ws = tmp_path / "flat_repo"
+    pkg = ws / "flatpkg"
+    pkg.mkdir(parents=True)
+    (ws / "pyproject.toml").write_text("[project]\nname = 'flatpkg'\n", encoding="utf-8")
+    (pkg / "__init__.py").write_text("ANSWER = 77\n", encoding="utf-8")
+
+    ops = WorkspaceOps(ws)
+    res = ops.run_verify(command_argv=[sys.executable, "-X", "utf8", "-c", "import flatpkg; print(flatpkg.ANSWER)"])
+    assert res.exit_code == 0
+    assert "77" in res.text

@@ -811,3 +811,36 @@ def test_prune_qoder_orphan_logs_protects_live_recent_and_symlinks(tmp_path: Pat
     if link_state is not None:
         assert link_state.is_symlink()
         assert "logs/sessions/linked" in result["skipped"]["symlink"]
+
+
+def test_prune_qoder_orphan_logs_prunes_orphan_tmp_project_slugs_without_waiting_7_days(tmp_path: Path):
+    qoder = tmp_path / "qoder"
+    (qoder / "projects" / "D--live-repo").mkdir(parents=True)
+    tmp_dir = qoder / "tmp"
+    # Live project slug in tmp/ must stay protected even when older than min_age_seconds.
+    live_slug = _make_log_entry(tmp_dir, "D--live-repo", mtime=NOW - 2 * DAY)
+    # Orphan Windows project slug (not in projects/) should prune after min_age_seconds (10 min).
+    orphan_win = _make_log_entry(tmp_dir, "D--deleted-wt", mtime=NOW - 1000)
+    # Orphan POSIX project slug (marked with .last-cleanup) should prune after min_age_seconds.
+    orphan_posix = tmp_dir / "-Users-dev-deleted-wt"
+    orphan_posix.mkdir(parents=True)
+    marker = orphan_posix / ".last-cleanup"
+    marker.write_text("", encoding="utf-8")
+    os.utime(marker, (NOW - 1000, NOW - 1000))
+    os.utime(orphan_posix, (NOW - 1000, NOW - 1000))
+    # Recent orphan slug (< min_age_seconds) stays protected.
+    recent_orphan = _make_log_entry(tmp_dir, "D--just-finished-wt", mtime=NOW - 30)
+    # Non-project tmp dir (e.g. telemetry) obeys conservative max_age_days=7.
+    telemetry = _make_log_entry(tmp_dir, "telemetry", mtime=NOW - 2 * DAY)
+
+    result = prune_qoder_orphan_logs(qoder, keep_last_runs=50, max_age_days=7, min_age_seconds=600, now=NOW)
+
+    assert result["tmp_pruned_count"] == 2
+    assert not orphan_win.exists()
+    assert not orphan_posix.exists()
+    assert live_slug.is_dir()
+    assert recent_orphan.is_dir()
+    assert telemetry.is_dir()
+    assert "tmp/D--live-repo" in result["skipped"]["live"]
+    assert "tmp/D--just-finished-wt" in result["skipped"]["recent"]
+    assert "tmp/telemetry" in result["skipped"]["recent"]

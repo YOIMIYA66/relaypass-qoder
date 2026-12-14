@@ -161,6 +161,27 @@ def _run_round_accepts(adapter: BackendAdapter, parameter: str) -> bool:
     return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+def _read_transcript_context_window(path: Path) -> tuple[bool, int | None]:
+    """Read last runtime-config contextWindow recorded in Qoder's session transcript."""
+    found = False
+    value: int | None = None
+    try:
+        for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not ln.strip():
+                continue
+            try:
+                ev = json.loads(ln)
+            except ValueError:
+                continue
+            if isinstance(ev, dict) and ev.get("type") == "runtime-config" and "contextWindow" in ev:
+                found = True
+                raw = ev.get("contextWindow")
+                value = raw if (isinstance(raw, int) and not isinstance(raw, bool)) else None
+    except OSError:
+        return False, None
+    return found, value
+
+
 class _ContextWindowQoderAdapter(QoderAdapter):
     """Forward-compatible QoderAdapter subclass injecting --context-window until upstream relaypass exposes it."""
 
@@ -183,9 +204,21 @@ class _ContextWindowQoderAdapter(QoderAdapter):
         prev = getattr(self._local, "context_window", None)
         self._local.context_window = context_window
         try:
-            return super().run_round(*args, **kwargs)
+            res = super().run_round(*args, **kwargs)
         finally:
             self._local.context_window = prev
+        if context_window is not None:
+            res.raw_meta["requested_context_window"] = context_window
+            if res.transcript_path:
+                found, actual_cw = _read_transcript_context_window(Path(res.transcript_path))
+                if found:
+                    res.raw_meta["verified_context_window"] = actual_cw
+                    if actual_cw != context_window:
+                        res.warnings.append(
+                            f"Requested context_window={context_window}, but Qoder transcript recorded "
+                            f"contextWindow={actual_cw!r}"
+                        )
+        return res
 
 
 _REAL_QODER_ADAPTER = QoderAdapter
@@ -2064,6 +2097,12 @@ def run_task(
                 "max_files_changed": eff_max_files,
                 "max_diff_lines": eff_max_diff,
                 "block_secrets": bool(eff_block_secrets),
+                "reviewer_effort": reviewer_effort,
+                "reviewer_hard": bool(reviewer_hard),
+                "max_output_tokens": max_output_tokens,
+                "max_model_request_retries": max_model_request_retries,
+                "max_turns_override": max_turns_override,
+                "context_window_override": context_window_override,
                 "brief": brief.strip(),
                 "task_type": route.name,
                 "route_skip_review": bool(skip_review),
@@ -3316,7 +3355,10 @@ def run_task(
         if effective_auto_prune and profile.policy.auto_prune_qoder_orphans:
             try:
                 prune_qoder_orphan_transcripts(state_dir=store.root)
-                prune_qoder_orphan_logs(state_dir=store.root)
+                prune_qoder_orphan_logs(
+                    state_dir=store.root,
+                    max_age_days=profile.policy.prune_max_age_days,
+                )
             except Exception as exc:  # noqa: BLE001 -- cleanup must never fail a completed run
                 _progress(quiet, f"warning: qoder orphan prune failed: {exc}")
 
@@ -3397,6 +3439,20 @@ def reply_task(
         if original_brief
         else message.strip()
     )
+    saved_rev_effort = job.get("reviewer_effort")
+    saved_rev_hard = bool(job.get("reviewer_hard", False))
+    eff_rev_effort = str(saved_rev_effort) if isinstance(saved_rev_effort, str) and saved_rev_effort.strip() else None
+    eff_rev_hard = saved_rev_hard if eff_rev_effort is None else False
+    eff_max_output = max_output_tokens if max_output_tokens is not None else job.get("max_output_tokens")
+    eff_max_retries = (
+        max_model_request_retries
+        if max_model_request_retries is not None
+        else job.get("max_model_request_retries")
+    )
+    eff_max_turns = max_turns_override if max_turns_override is not None else job.get("max_turns_override")
+    eff_context_window = (
+        context_window_override if context_window_override is not None else job.get("context_window_override")
+    )
     return run_task(
         cwd=exec_cwd,
         brief=reply_brief,
@@ -3404,15 +3460,17 @@ def reply_task(
         profile_path=profile_path,
         state_dir=state_dir,
         trial_log_path=trial_log_path,
+        reviewer_effort=eff_rev_effort,
+        reviewer_hard=eff_rev_hard,
         skip_review=skip_review,
         auto_prune=auto_prune,
         timeout_override=timeout_override,
         reviewer_timeout_override=reviewer_timeout_override,
         verify_timeout=verify_timeout,
-        max_output_tokens=max_output_tokens,
-        max_model_request_retries=max_model_request_retries,
-        max_turns_override=max_turns_override,
-        context_window_override=context_window_override,
+        max_output_tokens=eff_max_output,
+        max_model_request_retries=eff_max_retries,
+        max_turns_override=eff_max_turns,
+        context_window_override=eff_context_window,
         binary=binary,
         quiet=quiet,
         run_id=run_id,
