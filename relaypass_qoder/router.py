@@ -48,7 +48,6 @@ from .context import (
     _is_git_worktree_repo,
     _is_linked_worktree,
     _resolve_should_isolate,
-    _upstream_worktree_decision,
     initialize_job_state,
 )
 from .executor import run_fix_round, run_stage1_executor
@@ -135,7 +134,7 @@ __all__ = [
     "_git_stdout", "_has_peer_writer", "_incremental_credits", "_is_default_branch", "_is_git_worktree_repo", "_is_linked_worktree",
     "_is_number", "_is_resumable_network_error", "_is_zero_turn_transient_error", "_load_prompt_template", "_parse_qoder_review", "_path_inside",
     "_permission_denial_count", "_progress", "_raise_deferred_effort_error", "_read_transcript_context_window", "_resolve_fallback_effort", "_resolve_should_isolate",
-    "_result_permission_denials", "_run_round_accepts", "_save_round_files", "_unaccounted_timeout_rounds", "_upstream_worktree_decision", "_verify_effort_post_round",
+    "_result_permission_denials", "_run_round_accepts", "_save_round_files", "_unaccounted_timeout_rounds", "_verify_effort_post_round",
     "load_trial_stats", "prune_jobs", "reply_task", "run_task", "run_verify_commands",
 ]
 
