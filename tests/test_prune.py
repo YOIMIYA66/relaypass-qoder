@@ -14,7 +14,7 @@ from relaypass.core import RelayError, RoundResult
 
 from relaypass_qoder.cli import main as cli_main
 from relaypass_qoder.config import load_profile, package_root
-from relaypass_qoder.prune import prune_jobs
+from relaypass_qoder.prune import prune_jobs, prune_qoder_orphan_transcripts
 from relaypass_qoder.router import run_task
 
 NOW = 1_800_000_000.0
@@ -486,3 +486,214 @@ def test_cli_no_auto_prune_threads_explicit_false(tmp_path: Path, monkeypatch: p
 
     assert rc == 0
     assert captured["auto_prune"] is False
+
+
+def _make_project(
+    projects_dir: Path,
+    name: str,
+    *,
+    cwd: str | None = None,
+    mtime: float = NOW,
+    extra_lines: list[dict[str, Any]] | None = None,
+) -> Path:
+    project = projects_dir / name
+    project.mkdir(parents=True)
+    lines: list[dict[str, Any]] = []
+    if cwd is not None:
+        lines.append({"type": "user", "cwd": cwd})
+    else:
+        lines.append({"type": "assistant", "message": "no cwd here"})
+    lines.extend(extra_lines or [])
+    session_file = project / "session.jsonl"
+    session_file.write_text(
+        "\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8", newline="\n"
+    )
+    os.utime(session_file, (mtime, mtime))
+    os.utime(project, (mtime, mtime))
+    return project
+
+
+def test_prune_qoder_orphans_only_confirmed_missing_cwd(tmp_path: Path):
+    state = tmp_path / "state"
+    state.mkdir()
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    live_worktree = tmp_path / "live-worktree"
+    live_worktree.mkdir()
+    active_worktree = tmp_path / "active-worktree"  # intentionally missing on disk
+    deleted_worktree = tmp_path / "deleted-worktree"
+    (state / "active.json").write_text(
+        json.dumps({"run-1": {"pid": 123, "cwd": str(active_worktree)}}),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    orphan = _make_project(projects, "orphan", cwd=str(deleted_worktree), mtime=NOW - 1000)
+    live = _make_project(projects, "live", cwd=str(live_worktree), mtime=NOW - 1000)
+    active = _make_project(projects, "active", cwd=str(active_worktree), mtime=NOW - 1000)
+    unknown = _make_project(projects, "unknown", cwd=None, mtime=NOW - 1000)
+    recent = _make_project(projects, "recent", cwd=str(deleted_worktree), mtime=NOW - 10)
+
+    link: Path | None = None
+    try:
+        link = projects / "linked"
+        link.symlink_to(live_worktree, target_is_directory=True)
+    except OSError:
+        link = None
+
+    result = prune_qoder_orphan_transcripts(
+        projects, state_dir=state, min_age_seconds=600.0, now=NOW
+    )
+
+    assert result["pruned_dirs"] == ["orphan"]
+    assert result["pruned_count"] == 1
+    assert not orphan.exists()
+    assert live.is_dir()
+    assert active.is_dir()
+    assert unknown.is_dir()
+    assert recent.is_dir()
+    assert result["skipped"]["live_cwd"] == ["live"]
+    assert result["skipped"]["active"] == ["active"]
+    assert result["skipped"]["unknown_cwd"] == ["unknown"]
+    assert result["skipped"]["recent"] == ["recent"]
+    assert result["freed_bytes"] > 0
+    if link is not None:
+        assert link.is_symlink()
+        assert result["skipped"]["symlink"] == ["linked"]
+
+
+def test_prune_qoder_dry_run_reports_without_deleting(tmp_path: Path):
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    orphan = _make_project(projects, "orphan", cwd=str(tmp_path / "gone"), mtime=NOW - 1000)
+    payload = orphan / "payload.bin"
+    payload.write_bytes(b"0123456789")
+    os.utime(orphan, (NOW - 1000, NOW - 1000))
+
+    preview = prune_qoder_orphan_transcripts(projects, dry_run=True, now=NOW)
+
+    assert preview["dry_run"] is True
+    assert preview["pruned_dirs"] == ["orphan"]
+    assert preview["freed_bytes"] >= 10
+    assert orphan.is_dir()
+    assert payload.is_file()
+
+
+def test_prune_qoder_ignores_cwd_beyond_first_30_lines(tmp_path: Path):
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    project = projects / "deep-cwd"
+    project.mkdir()
+    lines = [json.dumps({"type": "assistant", "n": i}) for i in range(30)]
+    lines.append(json.dumps({"type": "user", "cwd": str(tmp_path / "gone")}))
+    (project / "session.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    os.utime(project, (NOW - 1000, NOW - 1000))
+
+    result = prune_qoder_orphan_transcripts(projects, now=NOW)
+
+    assert project.is_dir()
+    assert result["skipped"]["unknown_cwd"] == ["deep-cwd"]
+    assert result["pruned_count"] == 0
+
+
+def test_prune_qoder_active_slots_unreadable_fails_closed(tmp_path: Path):
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "active.json").write_text("{broken", encoding="utf-8", newline="\n")
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    project = _make_project(projects, "orphan", cwd=str(tmp_path / "gone"), mtime=NOW - 1000)
+
+    with pytest.raises(RelayError) as exc:
+        prune_qoder_orphan_transcripts(projects, state_dir=state, now=NOW)
+
+    assert exc.value.code == "active_slots_unreadable"
+    assert project.is_dir()
+
+
+def test_prune_qoder_refuses_symlinked_projects_dir(tmp_path: Path):
+    real = tmp_path / "real-projects"
+    real.mkdir()
+    _make_project(real, "orphan", cwd=str(tmp_path / "gone"), mtime=NOW - 1000)
+    link = tmp_path / "projects-link"
+    try:
+        link.symlink_to(real, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks are not available on this platform")
+
+    result = prune_qoder_orphan_transcripts(link, now=NOW)
+
+    assert result["total_scanned"] == 0
+    assert result["pruned_count"] == 0
+    assert result["skipped"]["symlink"] == [str(link)]
+    assert (real / "orphan").is_dir()
+
+
+def test_cli_prune_include_qoder_transcripts_dry_run_and_delete(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    state = tmp_path / "state"
+    state.mkdir()
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    real_now = time.time()
+    orphan = _make_project(
+        projects, "orphan", cwd=str(tmp_path / "gone"), mtime=real_now - 1000
+    )
+    live_worktree = tmp_path / "live"
+    live_worktree.mkdir()
+    live = _make_project(projects, "live", cwd=str(live_worktree), mtime=real_now - 1000)
+
+    rc, preview = _invoke_prune(
+        [
+            "--state-dir",
+            str(state),
+            "--keep-last",
+            "0",
+            "--include-qoder-transcripts",
+            "--qoder-projects-dir",
+            str(projects),
+            "--dry-run",
+            "--pretty",
+        ],
+        capsys,
+    )
+
+    assert rc == 0
+    transcripts = preview["qoder_transcripts"]
+    assert transcripts["dry_run"] is True
+    assert transcripts["pruned_dirs"] == ["orphan"]
+    assert orphan.is_dir()
+    assert live.is_dir()
+
+    rc2, actual = _invoke_prune(
+        [
+            "--state-dir",
+            str(state),
+            "--keep-last",
+            "0",
+            "--include-qoder-transcripts",
+            "--qoder-projects-dir",
+            str(projects),
+            "--pretty",
+        ],
+        capsys,
+    )
+
+    assert rc2 == 0
+    assert actual["qoder_transcripts"]["pruned_dirs"] == ["orphan"]
+    assert not orphan.exists()
+    assert live.is_dir()
+
+
+def test_prune_qoder_orphans_skips_project_with_recent_jsonl_mtime(tmp_path: Path):
+    projects = tmp_path / "projects"
+    projects.mkdir()
+    proj = _make_project(projects, "fresh-log", cwd=str(tmp_path / "gone"), mtime=NOW - 1000)
+    os.utime(proj / "session.jsonl", (NOW - 10, NOW - 10))
+    os.utime(proj, (NOW - 1000, NOW - 1000))
+
+    result = prune_qoder_orphan_transcripts(projects, min_age_seconds=600.0, now=NOW)
+    assert result["pruned_count"] == 0
+    assert result["skipped"]["recent"] == ["fresh-log"]
+    assert proj.is_dir()

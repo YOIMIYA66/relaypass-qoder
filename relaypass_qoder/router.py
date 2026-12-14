@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import difflib
+import inspect
 import json
 import os
 import re
@@ -64,6 +65,7 @@ from .prune import prune_jobs
 # Policy, effort-downgrade, tool-leak, and safety-gate errors NEVER silently fall back.
 RECOVERABLE_FALLBACK_CODES = frozenset({
     "qoder_timeout",
+    "qoder_max_turns_exceeded",
     "qoder_nonzero_exit",
     "qoder_result_invalid",
     "qoder_output_truncated",
@@ -102,6 +104,197 @@ def _is_zero_turn_transient_error(exc: RelayError) -> bool:
 
 def _is_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _permission_denial_count(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, (list, tuple)):
+        return len(value)
+    return 0
+
+
+def _result_permission_denials(result: RoundResult) -> int:
+    raw_meta = getattr(result, "raw_meta", None) or {}
+    return _permission_denial_count(raw_meta.get("permission_denials"))
+
+
+def _error_permission_denials(exc: RelayError) -> int:
+    details = exc.details or {}
+    if "permission_denials_count" in details:
+        return _permission_denial_count(details.get("permission_denials_count"))
+    if "permission_denials" in details:
+        return _permission_denial_count(details.get("permission_denials"))
+    parsed = details.get("parsed")
+    if isinstance(parsed, dict):
+        return _permission_denial_count(parsed.get("permission_denials"))
+    return 0
+
+
+def _unaccounted_timeout_rounds(attempts: list[dict[str, Any]]) -> int:
+    return sum(
+        1
+        for a in attempts
+        if isinstance(a, dict)
+        and a.get("error_code") in ("qoder_timeout", "qoder_max_turns_exceeded")
+        and a.get("delta_credits") is None
+    )
+
+
+def _run_round_accepts(adapter: BackendAdapter, parameter: str) -> bool:
+    try:
+        params = inspect.signature(adapter.run_round).parameters
+    except (TypeError, ValueError):
+        return False
+    if parameter in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+_NETWORK_DROP_MARKERS = (
+    "connect eacces",
+    "econnreset",
+    "etimedout",
+    "econnrefused",
+    "eai_again",
+    "enotfound",
+    "socket hang up",
+    "network error",
+    "fetch failed",
+    "tls handshake",
+    "tls error",
+    "ssl error",
+    "http 502",
+    "http 503",
+    "http 504",
+    "status 502",
+    "status 503",
+    "status 504",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+    "epipe",
+    "enetunreach",
+    "ehostunreach",
+)
+_NON_NETWORK_STOP_MARKERS = (
+    "repeated tool execution",
+    "max_tokens",
+    "effort_downgraded",
+    "qoder_tool_leak",
+)
+
+
+def _is_resumable_network_error(exc: RelayError) -> str | None:
+    """Return the native session id when a mid-run transient network drop is safe to warm-resume once."""
+    if exc.code not in ("qoder_nonzero_exit", "qoder_result_invalid"):
+        return None
+    details = exc.details or {}
+    if details.get("resumable") is not True:
+        return None
+    session_id = details.get("native_session_id")
+    if not isinstance(session_id, str) or not session_id.strip():
+        return None
+    parsed = details.get("parsed")
+    parsed_errors: list[str] = []
+    if isinstance(parsed, dict):
+        raw_errors = parsed.get("errors")
+        if isinstance(raw_errors, list):
+            parsed_errors = [str(x) for x in raw_errors]
+    text = f"{exc.message} {' '.join(parsed_errors)}".lower()
+    if any(marker in text for marker in _NON_NETWORK_STOP_MARKERS):
+        return None
+    if any(marker in text for marker in _NETWORK_DROP_MARKERS):
+        return session_id
+    return None
+
+
+def _extract_partial_stream_telemetry(exc: RelayError, round_dir: Path) -> dict[str, Any]:
+    """Recover partial round telemetry from error details or the round's stdout.jsonl transcript."""
+    details = exc.details or {}
+    assistant_turns = details.get("assistant_turns")
+    tool_calls = details.get("tool_calls")
+    last_tool = details.get("last_tool")
+    stdout_bytes = details.get("stdout_bytes")
+    telemetry: dict[str, Any] = {
+        "assistant_turns": assistant_turns if isinstance(assistant_turns, int) and not isinstance(assistant_turns, bool) else None,
+        "tool_calls": tool_calls if isinstance(tool_calls, int) and not isinstance(tool_calls, bool) else None,
+        "last_tool": last_tool if isinstance(last_tool, str) and last_tool else None,
+        "stdout_bytes": stdout_bytes if isinstance(stdout_bytes, int) and not isinstance(stdout_bytes, bool) else None,
+        "permission_denials_count": _error_permission_denials(exc),
+    }
+    stdout_log = round_dir / "stdout.jsonl"
+    if not stdout_log.is_file():
+        if telemetry["stdout_bytes"] is None:
+            telemetry["stdout_bytes"] = 0
+        return telemetry
+
+    try:
+        raw_text = stdout_log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        if telemetry["stdout_bytes"] is None:
+            telemetry["stdout_bytes"] = 0
+        return telemetry
+
+    if telemetry["stdout_bytes"] is None:
+        telemetry["stdout_bytes"] = len(raw_text.encode("utf-8"))
+
+    parsed_assistant_turns = 0
+    seen_assistant_ids: set[str] = set()
+    parsed_tool_calls = 0
+    parsed_last_tool: str | None = None
+    parsed_denials = 0
+    saw_structured_event = False
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        with contextlib.suppress(ValueError):
+            event = json.loads(stripped)
+            if not isinstance(event, dict):
+                continue
+            saw_structured_event = True
+            event_type = str(event.get("type") or "")
+            if event_type in ("assistant", "assistant_message"):
+                msg = event.get("message")
+                msg_id = msg.get("id") if isinstance(msg, dict) else None
+                if isinstance(msg_id, str) and msg_id.strip():
+                    key = msg_id.strip()
+                    if key not in seen_assistant_ids:
+                        seen_assistant_ids.add(key)
+                        parsed_assistant_turns += 1
+                else:
+                    parsed_assistant_turns += 1
+                if isinstance(msg, dict):
+                    content = msg.get("content")
+                    if isinstance(content, list):
+                        for blk in content:
+                            if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                                parsed_tool_calls += 1
+                                blk_name = blk.get("name")
+                                if isinstance(blk_name, str) and blk_name:
+                                    parsed_last_tool = blk_name
+            tool_name = event.get("tool_name") or event.get("name")
+            if event_type in ("tool_use", "tool_call") or tool_name:
+                parsed_tool_calls += 1
+                if isinstance(tool_name, str) and tool_name:
+                    parsed_last_tool = tool_name
+            parsed_denials += _permission_denial_count(event.get("permission_denials"))
+            if "permission_denials_count" in event:
+                parsed_denials += _permission_denial_count(event.get("permission_denials_count"))
+
+    if saw_structured_event:
+        if telemetry["assistant_turns"] is None:
+            telemetry["assistant_turns"] = parsed_assistant_turns
+        if telemetry["tool_calls"] is None:
+            telemetry["tool_calls"] = parsed_tool_calls
+        if telemetry["last_tool"] is None:
+            telemetry["last_tool"] = parsed_last_tool
+        if not telemetry["permission_denials_count"]:
+            telemetry["permission_denials_count"] = parsed_denials
+    return telemetry
 
 
 def _incremental_credits(
@@ -649,6 +842,8 @@ def _append_trial_metric(log_path: Path, report: dict[str, Any]) -> None:
         "failed_credits": failed_credits,
         "failed_duration_ms": int(report.get("failed_duration_ms") or 0),
         "attempts": list(report.get("attempts") or []),
+        "permission_denials_count": int(report.get("permission_denials_count") or 0),
+        "unaccounted_timeout_rounds": int(report.get("unaccounted_timeout_rounds") or 0),
         "first_pass_ok": bool(report["first_pass_ok"]),
         "primary_pass_ok": bool(report.get("primary_pass_ok", False)),
         "inferred_verdict": bool(report.get("inferred_verdict", False)),
@@ -697,6 +892,12 @@ def load_trial_stats(log_path: Path | None = None) -> dict[str, Any]:
             and not (r.get("fallback_events") or [])
         )
         credit_values = [float(r["total_credits"]) for r in rows if _is_number(r.get("total_credits"))]
+        total_permission_denials = sum(
+            int(r.get("permission_denials_count") or 0) for r in rows
+        )
+        runs_with_permission_denials = sum(
+            1 for r in rows if int(r.get("permission_denials_count") or 0) > 0
+        )
         status_counts: dict[str, int] = {}
         timeout_count = 0
         for r in rows:
@@ -725,6 +926,8 @@ def load_trial_stats(log_path: Path | None = None) -> dict[str, Any]:
             "credits_coverage": len(credit_values),
             "total_credits": round(sum(credit_values), 6) if credit_values else None,
             "avg_credits": round(sum(credit_values) / len(credit_values), 6) if credit_values else None,
+            "total_permission_denials": total_permission_denials,
+            "runs_with_permission_denials": runs_with_permission_denials,
         }
 
     overall = summarize(records)
@@ -764,6 +967,8 @@ def load_trial_stats(log_path: Path | None = None) -> dict[str, Any]:
         "credits_coverage": overall["credits_coverage"],
         "total_credits": overall["total_credits"],
         "avg_credits": overall["avg_credits"],
+        "total_permission_denials": overall["total_permission_denials"],
+        "runs_with_permission_denials": overall["runs_with_permission_denials"],
         "avg_wall_clock_ms": overall["avg_wall_clock_ms"],
         "runs_by_route": {rt: bucket["runs"] for rt, bucket in by_route.items()},
         "runs_by_version": {ver: bucket["runs"] for ver, bucket in by_version.items()},
@@ -870,6 +1075,7 @@ def run_task(
     verify_timeout: int = 300,
     max_output_tokens: int | None = None,
     max_model_request_retries: int | None = None,
+    max_turns_override: int | None = None,
     binary: str | None = None,
     quiet: bool = False,
     run_id: str | None = None,
@@ -959,6 +1165,13 @@ def run_task(
 
     tlog = trial_log_path or default_trial_log_path(store.root)
     adapter = adapter_factory() if adapter_factory else QoderAdapter()
+    max_turns_supported = _run_round_accepts(adapter, "max_turns")
+
+    def _max_turns_for(model_name: str) -> int | None:
+        if max_turns_override is not None:
+            return int(max_turns_override)
+        spec = profile.models.get(model_name)
+        return spec.max_turns if spec is not None else None
     if reply_mode:
         assert _reply_job is not None
         allow_list = list(_reply_job.get("allow_globs") or [])
@@ -1111,6 +1324,113 @@ def run_task(
             job_record["last_review"] = review_summary_entry
         store.save_job(job_record)
 
+    def _record_failed_round(
+        rdir: Path,
+        *,
+        round_index: int,
+        model: str | None,
+        effort: str | None,
+        role: str | None,
+        prompt: str,
+        exc: RelayError,
+        delta_credits: float | None,
+        duration_ms: int,
+        resume_session_id: str | None,
+    ) -> None:
+        if job_record is None:
+            return
+        details = exc.details or {}
+        if exc.code == "qoder_timeout":
+            status = kind = "timeout"
+        elif exc.code == "qoder_max_turns_exceeded":
+            status = kind = "max_turns"
+        else:
+            status = kind = "error"
+        telemetry = _extract_partial_stream_telemetry(exc, rdir)
+        raw_exit = details.get("exit_code")
+        try:
+            exit_code = int(raw_exit) if raw_exit is not None else -1
+        except (TypeError, ValueError):
+            exit_code = -1
+        native_sid = details.get("native_session_id")
+        if not isinstance(native_sid, str) or not native_sid:
+            native_sid = resume_session_id
+
+        rdir.mkdir(parents=True, exist_ok=True)
+        (rdir / "prompt.md").write_text(prompt, encoding="utf-8", newline="\n")
+        meta = {
+            "status": status,
+            "error_code": exc.code,
+            "error_message": exc.message,
+            "duration_ms": max(0, int(duration_ms)),
+            "credits": delta_credits,
+            "native_session_id": native_sid,
+            "assistant_turns": telemetry["assistant_turns"],
+            "tool_calls": telemetry["tool_calls"],
+            "last_tool": telemetry["last_tool"],
+            "stdout_bytes": telemetry["stdout_bytes"],
+            "permission_denials_count": telemetry["permission_denials_count"],
+        }
+        with contextlib.suppress(OSError):
+            (rdir / "meta.json").write_text(
+                json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
+            )
+
+        record = {
+            "round_index": round_index,
+            "kind": kind,
+            "timestamp": utc_now(),
+            "backend": "qoder",
+            "model": model or "",
+            "effort": effort,
+            "role": role or "worker",
+            "native_session_id": native_sid,
+            "exit_code": exit_code,
+            "duration_ms": max(0, int(duration_ms)),
+            "credits": delta_credits,
+            "cost_usd": None,
+            "num_turns": telemetry["assistant_turns"],
+            "native_model_keys": [],
+            "verified_effort": None,
+            "transcript_path": None,
+            "warnings": [],
+            "parsed": {
+                "status": "ERROR",
+                "inferred": True,
+                "summary": exc.message[:300],
+                "question": "",
+                "reason": exc.code,
+            },
+            "gate": {},
+            "prompt_path": str(rdir / "prompt.md"),
+            "response_path": "",
+            "artifacts_dir": str(rdir),
+            "assistant_turns": telemetry["assistant_turns"],
+            "tool_calls": telemetry["tool_calls"],
+            "last_tool": telemetry["last_tool"],
+            "stdout_bytes": telemetry["stdout_bytes"],
+            "error_code": exc.code,
+            "error_message": exc.message,
+            "permission_denials_count": telemetry["permission_denials_count"],
+        }
+        if kind in ("timeout", "max_turns") and delta_credits is None:
+            record["credits_unknown"] = True
+
+        if attempts:
+            attempts[-1].update({
+                "assistant_turns": telemetry["assistant_turns"],
+                "tool_calls": telemetry["tool_calls"],
+                "last_tool": telemetry["last_tool"],
+                "stdout_bytes": telemetry["stdout_bytes"],
+                "error_code": exc.code,
+                "error_message": exc.message,
+                "permission_denials_count": telemetry["permission_denials_count"],
+            })
+
+        job_record["rounds"].append(record)
+        job_record["credits_summary"] = _build_credits_summary(job_record["rounds"])
+        store.save_job(job_record)
+
     def _account_attempt(
         *,
         stage: str,
@@ -1144,6 +1464,9 @@ def run_task(
             "delta_credits": delta,
             "outcome": "success" if error is None else "error",
             "error_code": error.code if error else None,
+            "permission_denials_count": (
+                _result_permission_denials(result) if result is not None else _error_permission_denials(error)
+            ),
             "attempt_index": len(attempts) + 1,
         }
         attempts.append(attempt)
@@ -1153,6 +1476,14 @@ def run_task(
                 has_failed_credits = True
                 failed_credits_sum = round(failed_credits_sum + delta, 6)
         return delta
+
+    def _attempts_permission_denials(*stages: str) -> int:
+        wanted = set(stages)
+        return sum(
+            int(a.get("permission_denials_count") or 0)
+            for a in attempts
+            if isinstance(a, dict) and a.get("stage") in wanted
+        )
 
     def _verify_accounted_effort(result: RoundResult, requested_effort: str) -> None:
         nonlocal failed_credits_sum, has_failed_credits, failed_duration_ms
@@ -1209,7 +1540,35 @@ def run_task(
         )
         return vr
 
-    def _run_round_resilient(*, round_dir: Path, label: str, stage: str, **kwargs: Any) -> RoundResult:
+    def _run_round_resilient(
+        *, round_dir: Path, label: str, stage: str, round_index: int, **kwargs: Any
+    ) -> RoundResult:
+        if max_turns_supported and "max_turns" not in kwargs:
+            effective_max_turns = _max_turns_for(str(kwargs.get("model") or ""))
+            if effective_max_turns is not None:
+                kwargs["max_turns"] = effective_max_turns
+
+        def _record_failure(
+            exc: RelayError,
+            delta: float | None,
+            started_at: float,
+            record_dir: Path,
+            call_kwargs: dict[str, Any] | None = None,
+        ) -> None:
+            active_kwargs = call_kwargs if call_kwargs is not None else kwargs
+            _record_failed_round(
+                record_dir,
+                round_index=round_index,
+                model=active_kwargs.get("model"),
+                effort=active_kwargs.get("effort"),
+                role=active_kwargs.get("role"),
+                prompt=str(active_kwargs.get("prompt") or ""),
+                exc=exc,
+                delta_credits=delta,
+                duration_ms=max(0, round((time.perf_counter() - started_at) * 1000)),
+                resume_session_id=active_kwargs.get("resume_session_id"),
+            )
+
         started = time.perf_counter()
         try:
             result = adapter.run_round(round_dir=round_dir, **kwargs)
@@ -1217,13 +1576,53 @@ def run_task(
             return result
         except RelayError as exc:
             enriched = _enrich_qoder_error(exc, round_dir)
-            _account_attempt(
+            delta = _account_attempt(
                 stage=stage,
                 started=started,
                 error=enriched,
                 **kwargs,
             )
+            resume_sid = _is_resumable_network_error(enriched)
+            if resume_sid is not None:
+                _progress(
+                    quiet,
+                    f"{label}: transient network drop ({enriched.code}); warm-resuming session {resume_sid[:8]} once...",
+                )
+                if transient_retry_delay > 0:
+                    time.sleep(transient_retry_delay)
+                _emit_phase(
+                    "transient_resume_retry",
+                    stage=stage,
+                    model=kwargs.get("model"),
+                    session_id=resume_sid,
+                    error_code=enriched.code,
+                )
+                retry_dir = round_dir / "retry_resume"
+                retry_dir.mkdir(parents=True, exist_ok=True)
+                retry_kwargs = dict(kwargs)
+                retry_kwargs["resume_session_id"] = resume_sid
+                retry_kwargs["prompt"] = (
+                    "The previous turn was interrupted by a transient network error before completion. "
+                    "Continue from where you left off in this session, verify your work, and finish with the "
+                    "required final trailer."
+                )
+                retry_started = time.perf_counter()
+                try:
+                    result = adapter.run_round(round_dir=retry_dir, **retry_kwargs)
+                    _account_attempt(stage=stage, started=retry_started, result=result, **retry_kwargs)
+                    return result
+                except RelayError as retry_exc:
+                    retry_enriched = _enrich_qoder_error(retry_exc, retry_dir)
+                    retry_delta = _account_attempt(
+                        stage=stage,
+                        started=retry_started,
+                        error=retry_enriched,
+                        **retry_kwargs,
+                    )
+                    _record_failure(retry_enriched, retry_delta, retry_started, retry_dir, retry_kwargs)
+                    raise retry_enriched from exc
             if not _is_zero_turn_transient_error(enriched):
+                _record_failure(enriched, delta, started, round_dir)
                 raise enriched from exc
             _progress(quiet, f"{label}: zero-turn transient error ({exc.message}); retrying once...")
             if transient_retry_delay > 0:
@@ -1235,12 +1634,13 @@ def run_task(
                 return result
             except RelayError as exc2:
                 exc2 = _enrich_qoder_error(exc2, round_dir)
-                _account_attempt(
+                delta2 = _account_attempt(
                     stage=stage,
                     started=started,
                     error=exc2,
                     **kwargs,
                 )
+                _record_failure(exc2, delta2, started, round_dir)
                 raise exc2 from exc
 
     def _finalize(
@@ -1291,6 +1691,10 @@ def run_task(
             "verify": verify_compact,
             "fallback_events": fallback_events,
             "attempts": attempts,
+            "permission_denials_count": sum(
+                int(a.get("permission_denials_count") or 0) for a in attempts if isinstance(a, dict)
+            ),
+            "unaccounted_timeout_rounds": _unaccounted_timeout_rounds(attempts),
             "failed_credits": failed_credits_sum if has_failed_credits else None,
             "failed_duration_ms": failed_duration_ms,
             "audit_delivered": bool(
@@ -1560,6 +1964,7 @@ def run_task(
                 res = _run_round_resilient(
                     label=f"Stage 1 {cand_model}",
                     stage="executor",
+                    round_index=round_seq,
                     prompt=prompt,
                     cwd=exec_cwd,
                     role=slot_role,
@@ -1623,6 +2028,7 @@ def run_task(
                             "fallback_used": idx > 0,
                             "duration_ms": res.duration_ms,
                             "credits": attempts[-1]["delta_credits"],
+                            "permission_denials_count": _attempts_permission_denials("executor", "fix"),
                         },
                         reviewer_meta=None,
                         touched_files=list(gate.touched_files),
@@ -1654,6 +2060,7 @@ def run_task(
                             "fallback_used": executor_fallback_used,
                             "duration_ms": res.duration_ms,
                             "credits": attempts[-1]["delta_credits"],
+                            "permission_denials_count": _attempts_permission_denials("executor", "fix"),
                         },
                         reviewer_meta=None,
                         touched_files=exec_gate_touched,
@@ -1704,6 +2111,7 @@ def run_task(
             "fallback_used": executor_fallback_used,
             "duration_ms": exec_result.duration_ms,
             "credits": attempts[-1]["delta_credits"],
+            "permission_denials_count": _attempts_permission_denials("executor", "fix"),
         }
 
         reviewer_meta: dict[str, Any] | None = None
@@ -1777,6 +2185,7 @@ def run_task(
                 res = _run_round_resilient(
                     label=f"Fix round {fix_rounds} {actual_executor}",
                     stage="fix",
+                    round_index=round_seq,
                     prompt=fix_prompt,
                     cwd=exec_cwd,
                     role=slot_role,
@@ -1827,6 +2236,7 @@ def run_task(
             exec_result = res
             actual_executor_sid = res.native_session_id or actual_executor_sid
             executor_meta["duration_ms"] = (executor_meta.get("duration_ms") or 0) + res.duration_ms
+            executor_meta["permission_denials_count"] = _attempts_permission_denials("executor", "fix")
             fix_delta_credits = attempts[-1]["delta_credits"]
             if _is_number(fix_delta_credits):
                 executor_meta["credits"] = round(
@@ -2064,6 +2474,7 @@ def run_task(
                         res = _run_round_resilient(
                             label=f"Stage 2 {rmodel}",
                             stage="reviewer",
+                            round_index=round_seq,
                             prompt=rev_prompt,
                             cwd=exec_cwd,
                             role="readonly",  # Strict tool-level isolation: Read,Glob,Grep ONLY
@@ -2116,6 +2527,7 @@ def run_task(
                         res = _run_round_resilient(
                             label=f"Stage 2 cold retry {rmodel}",
                             stage="reviewer",
+                            round_index=round_seq,
                             prompt=rev_prompt,
                             cwd=exec_cwd,
                             role="readonly",
@@ -2156,6 +2568,7 @@ def run_task(
                         "fallback_used": is_fb,
                         "duration_ms": prev_rev_dur + res.duration_ms,
                         "credits": merged_rev_cred,
+                        "permission_denials_count": _attempts_permission_denials("reviewer", "reviewer_clarify"),
                     }
                     parsed_rev_now = _parse_qoder_review(res.response_text)
                     parsed_rev_turn = {
@@ -2255,6 +2668,7 @@ def run_task(
                             clar_res = _run_round_resilient(
                                 label=f"Stage 2 clarification {rmodel}",
                                 stage="reviewer_clarify",
+                                round_index=round_seq,
                                 prompt=clar_prompt,
                                 cwd=exec_cwd,
                                 role="readonly",
@@ -2284,6 +2698,9 @@ def run_task(
                             next_reviewer_meta["duration_ms"] = int(
                                 next_reviewer_meta.get("duration_ms") or 0
                             ) + clar_res.duration_ms
+                            next_reviewer_meta["permission_denials_count"] = _attempts_permission_denials(
+                                "reviewer", "reviewer_clarify"
+                            )
                             if _is_number(clar_delta_credits):
                                 base_cred = next_reviewer_meta.get("credits")
                                 next_reviewer_meta["credits"] = round(
@@ -2631,6 +3048,10 @@ def run_task(
                 "reviewer": locals().get("reviewer_meta"),
                 "fallback_events": fallback_events,
                 "attempts": attempts,
+                "permission_denials_count": sum(
+                    int(a.get("permission_denials_count") or 0) for a in attempts if isinstance(a, dict)
+                ),
+                "unaccounted_timeout_rounds": _unaccounted_timeout_rounds(attempts),
                 "failed_credits": failed_credits_sum if has_failed_credits else None,
                 "failed_duration_ms": failed_duration_ms,
                 "error": error_info,
@@ -2677,6 +3098,7 @@ def reply_task(
     verify_timeout: int = 300,
     max_output_tokens: int | None = None,
     max_model_request_retries: int | None = None,
+    max_turns_override: int | None = None,
     binary: str | None = None,
     quiet: bool = False,
     on_event: Callable[[dict[str, Any]], None] | None = None,
@@ -2751,6 +3173,7 @@ def reply_task(
         verify_timeout=verify_timeout,
         max_output_tokens=max_output_tokens,
         max_model_request_retries=max_model_request_retries,
+        max_turns_override=max_turns_override,
         binary=binary,
         quiet=quiet,
         run_id=run_id,

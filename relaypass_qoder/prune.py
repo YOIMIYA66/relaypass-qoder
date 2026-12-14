@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -172,6 +173,174 @@ def prune_jobs(
         result["freed_bytes"] += size
 
     result["pruned_count"] = len(pruned_run_ids)
+    result["kept_count"] = result["total_scanned"] - result["pruned_count"]
+    for values in skipped.values():
+        values.sort()
+    return result
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return False
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        try:
+            return bool(is_junction())
+        except OSError:
+            return False
+    return False
+
+
+def _active_cwd_paths(state_dir: Path) -> set[str]:
+    active_path = state_dir / "active.json"
+    if not active_path.exists():
+        return set()
+    try:
+        raw = json.loads(active_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise TypeError("active slots must be a JSON object")
+        cwds: set[str] = set()
+        for value in raw.values():
+            if isinstance(value, dict):
+                cwd = value.get("cwd")
+                if isinstance(cwd, str) and cwd.strip():
+                    cwds.add(cwd.strip())
+        return cwds
+    except (OSError, UnicodeError, ValueError, TypeError) as exc:
+        raise RelayError(
+            "active_slots_unreadable",
+            f"Cannot safely prune because active slots are unreadable: {active_path}: {exc}",
+        ) from exc
+
+
+def _normalize_path(path: str) -> str:
+    return os.path.normcase(os.path.abspath(os.path.expanduser(path)))
+
+
+def _scan_project_cwds(project_dir: Path) -> list[str]:
+    cwds: list[str] = []
+    jsonl_files = sorted(project_dir.glob("*.jsonl"))[:10]
+    for jsonl_file in jsonl_files:
+        if _is_link_or_junction(jsonl_file):
+            continue
+        try:
+            with jsonl_file.open("r", encoding="utf-8", errors="replace") as fh:
+                for line_idx, line in enumerate(fh):
+                    if line_idx >= 30:
+                        break
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    with contextlib.suppress(ValueError):
+                        event = json.loads(stripped)
+                        if isinstance(event, dict):
+                            cwd = event.get("cwd")
+                            if isinstance(cwd, str) and cwd.strip():
+                                cwds.append(cwd.strip())
+        except OSError:
+            continue
+    return cwds
+
+
+def _project_latest_mtime(project_dir: Path) -> float | None:
+    try:
+        latest = project_dir.stat(follow_symlinks=False).st_mtime
+    except OSError:
+        return None
+    for jsonl_file in project_dir.glob("*.jsonl"):
+        if _is_link_or_junction(jsonl_file):
+            continue
+        with contextlib.suppress(OSError):
+            latest = max(latest, jsonl_file.stat(follow_symlinks=False).st_mtime)
+    return latest
+
+
+def prune_qoder_orphan_transcripts(
+    projects_dir: Path | None = None,
+    *,
+    state_dir: Path | None = None,
+    dry_run: bool = False,
+    min_age_seconds: float = 600.0,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Remove Qoder project transcript directories whose recorded cwd no longer exists."""
+    if projects_dir is None:
+        base = os.environ.get("QODER_CONFIG_DIR")
+        projects_dir = (Path(base).expanduser() if base else Path.home() / ".qoder") / "projects"
+    projects_dir = Path(projects_dir).expanduser()
+
+    skipped: dict[str, list[str]] = {
+        "active": [],
+        "live_cwd": [],
+        "recent": [],
+        "symlink": [],
+        "unknown_cwd": [],
+    }
+    result: dict[str, Any] = {
+        "projects_dir": str(projects_dir),
+        "dry_run": bool(dry_run),
+        "min_age_seconds": float(min_age_seconds),
+        "total_scanned": 0,
+        "pruned_count": 0,
+        "pruned_dirs": [],
+        "freed_bytes": 0,
+        "kept_count": 0,
+        "skipped": skipped,
+        "errors": [],
+    }
+    if not projects_dir.is_dir() or _is_link_or_junction(projects_dir):
+        if projects_dir.exists() and _is_link_or_junction(projects_dir):
+            skipped["symlink"].append(str(projects_dir))
+        return result
+
+    active_cwds: set[str] = set()
+    if state_dir is not None:
+        active_cwds = {_normalize_path(c) for c in _active_cwd_paths(Path(state_dir))}
+
+    now_ts = time.time() if now is None else float(now)
+    pruned_dirs: list[str] = result["pruned_dirs"]
+    errors: list[dict[str, str]] = result["errors"]
+    for child in sorted(projects_dir.iterdir(), key=lambda path: path.name):
+        if _is_link_or_junction(child):
+            result["total_scanned"] += 1
+            skipped["symlink"].append(child.name)
+            continue
+        if not child.is_dir():
+            continue
+        result["total_scanned"] += 1
+
+        cwds = _scan_project_cwds(child)
+        if not cwds:
+            skipped["unknown_cwd"].append(child.name)
+            continue
+        if any(Path(c).expanduser().exists() for c in cwds):
+            skipped["live_cwd"].append(child.name)
+            continue
+        if any(_normalize_path(c) in active_cwds for c in cwds):
+            skipped["active"].append(child.name)
+            continue
+        child_mtime = _project_latest_mtime(child)
+        if child_mtime is None or now_ts - child_mtime < min_age_seconds:
+            skipped["recent"].append(child.name)
+            continue
+
+        size = _directory_size(child)
+        if dry_run:
+            pruned_dirs.append(child.name)
+            result["freed_bytes"] += size
+            continue
+        try:
+            shutil.rmtree(child, onerror=_remove_readonly)
+        except OSError as exc:
+            errors.append({"project": child.name, "error": str(exc)})
+            continue
+        pruned_dirs.append(child.name)
+        result["freed_bytes"] += size
+
+    result["pruned_count"] = len(pruned_dirs)
     result["kept_count"] = result["total_scanned"] - result["pruned_count"]
     for values in skipped.values():
         values.sort()

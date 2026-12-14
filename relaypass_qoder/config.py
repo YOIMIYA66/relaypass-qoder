@@ -26,6 +26,7 @@ class ModelSpec:
     supported_efforts: tuple[str, ...]
     timeout: int
     hard_timeout: int | None = None
+    max_turns: int | None = None
     recommended_context: str = "200K"
     notes: str = ""
 
@@ -192,6 +193,12 @@ def load_profile(profile_path: Path | None = None) -> QoderProfile:
             if raw_hard_timeout is not None
             else None
         )
+        raw_max_turns = mdata.get("max_turns")
+        max_turns = (
+            _require_int(raw_max_turns, f"models.{mname}.max_turns", path, minimum=1)
+            if raw_max_turns is not None
+            else None
+        )
         models[mname] = ModelSpec(
             name=mname,
             role=_require_str(mdata.get("role", "general"), f"models.{mname}.role", path),
@@ -200,6 +207,7 @@ def load_profile(profile_path: Path | None = None) -> QoderProfile:
             supported_efforts=efforts,
             timeout=_require_int(mdata.get("timeout", 360), f"models.{mname}.timeout", path, minimum=10),
             hard_timeout=hard_timeout,
+            max_turns=max_turns,
             recommended_context=str(mdata.get("recommended_context", "200K")),
             notes=str(mdata.get("notes", "")),
         )
