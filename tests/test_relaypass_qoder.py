@@ -190,7 +190,8 @@ def test_profile_loads_three_models_and_six_routes():
     }
     assert profile.policy.default_route == "backend_and_debug"
     assert profile.policy.max_fix_rounds == 1
-    assert profile.models["DeepSeek-Flash"].timeout == 600
+    assert profile.models["DeepSeek-Flash"].timeout == 900
+    assert profile.models["DeepSeek-Flash"].hard_timeout == 1200
     assert profile.models["GLM-5.4"].timeout == 1200
     assert profile.models["Qwen4-Max"].timeout == 480
     assert profile.models["DeepSeek-Flash"].supported_efforts == ("high", "max")
@@ -2319,7 +2320,7 @@ def test_max_concurrent_policy_and_env_override(monkeypatch: pytest.MonkeyPatch)
     assert exc2.value.code == "invalid_args"
 
 
-def test_deepseek_flash_hard_timeout_auto_widens_to_900s(tmp_path: Path):
+def test_deepseek_flash_hard_timeout_auto_widens_to_1200s(tmp_path: Path):
     repo = tmp_path / "repo"
     _init_repo(repo)
 
@@ -2337,7 +2338,7 @@ def test_deepseek_flash_hard_timeout_auto_widens_to_900s(tmp_path: Path):
         quiet=True,
         adapter_factory=lambda: high_adapter,
     )
-    assert high_adapter.calls[0]["timeout"] == 600
+    assert high_adapter.calls[0]["timeout"] == 900
 
     hard_adapter = ScriptedQoderAdapter([
         {"expect_model": "DeepSeek-Flash", "expect_effort": "max", "writes": {"src/app.py": "def add(a, b):\n    return a + b + 0\n"}},
@@ -2354,7 +2355,7 @@ def test_deepseek_flash_hard_timeout_auto_widens_to_900s(tmp_path: Path):
         quiet=True,
         adapter_factory=lambda: hard_adapter,
     )
-    assert hard_adapter.calls[0]["timeout"] == 900
+    assert hard_adapter.calls[0]["timeout"] == 1200
 
     override_adapter = ScriptedQoderAdapter([
         {"expect_model": "DeepSeek-Flash", "expect_effort": "max", "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"}},
@@ -2952,15 +2953,20 @@ def test_partial_stream_telemetry_parses_nested_qoder_tool_use_blocks(tmp_path: 
         json.dumps({"type": "system", "subtype": "init", "session_id": "11111111-1111-1111-1111-111111111111"}),
         json.dumps({
             "type": "assistant",
-            "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"path": "a.py"}}]},
+            "message": {"id": "msg-1", "content": [{"type": "thinking", "thinking": "..."}]},
+        }),
+        json.dumps({
+            "type": "assistant",
+            "message": {"id": "msg-1", "content": [{"type": "tool_use", "name": "Read", "input": {"path": "a.py"}}]},
         }),
         json.dumps({
             "type": "assistant",
             "message": {
+                "id": "msg-2",
                 "content": [
                     {"type": "text", "text": "Checking tests"},
                     {"type": "tool_use", "name": "Bash", "input": {"command": "pytest"}},
-                ]
+                ],
             },
         }),
     ]

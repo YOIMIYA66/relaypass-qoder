@@ -1,6 +1,6 @@
 ---
 name: relaypass-qoder
-description: Qoder three-model (DeepSeek-Flash, GLM-5.4, Qwen4-Max) six-route companion extension built on neutral relaypass >= 1.6.0. Enforces explicit reasoning effort (fail-loud; default high, GLM-5.4 locked at high, DeepSeek-Flash max with 900s hard timeout / Qwen4-Max xhigh on --hard), 6 concurrent slots, tool-level read-only isolation, content gates (--block-secrets/--max-files-changed/--max-diff-lines), anti-self-review + double-fallback conflict circuit breaker, blocking-only fix feedback, warm session re-review with incremental fix diffs, one-turn trailer clarification, compact RelayReport handoff, trial telemetry, and a `reply <run_id>` resume command. Use when dispatching coding, audit, research, frontend, or scientific tasks to local Qoder Chinese models.
+description: Qoder three-model (DeepSeek-Flash, GLM-5.4, Qwen4-Max) six-route companion extension built on neutral relaypass >= 1.6.0. Enforces explicit reasoning effort (fail-loud; default high, GLM-5.4 locked at high, DeepSeek-Flash max with 1200s hard timeout / Qwen4-Max xhigh on --hard), 6 concurrent slots, per-model max_turns turn brake, tool-level read-only isolation, content gates (--block-secrets/--max-files-changed/--max-diff-lines), anti-self-review + double-fallback conflict circuit breaker, blocking-only fix feedback, warm session re-review with incremental fix diffs, transient network warm-resume retry, one-turn trailer clarification, compact RelayReport handoff, trial telemetry, orphan transcript pruning, and a `reply <run_id>` resume command. Use when dispatching coding, audit, research, frontend, or scientific tasks to local Qoder Chinese models.
 ---
 
 # relaypass-Qoder — 本地 Qoder 三剑客六路由调度 Skill
@@ -40,11 +40,11 @@ description: Qoder three-model (DeepSeek-Flash, GLM-5.4, Qwen4-Max) six-route co
 - 任何不支持的档位或 transcript 核验不一致都会直接报错中止（`unsupported_effort` / `effort_downgraded`），严禁静默降级。
 - **实战切片、并发槽与超时最佳实践（`v0.6.0` 基于本机百单遥测与 `qodercli 1.1.110` 实测调优）**：
   - **并发槽默认 `max_concurrent = 6`**（支持 `RELAYPASS_QODER_MAX_CONCURRENT` 环境变量覆盖；单仓库多路并发仍建议 ≤ 2–3 路且 `--allow` 严格互斥，多仓库跨项目可安全吃到 6 槽）。
-  - **`DeepSeek-Flash` 选档铁律**：日常 90% 任务**默认稳用 `high`**（实测 5~6 分钟 / 3.5~5.3 cr，稳在 `600s` 超时墙内）；仅在碰到复杂状态机或难缠根因 Bug 时再显式加 `--hard` 升 `max`（`v0.6.0` 已配置 `hard_timeout = 900`，开 `--hard` 自动放宽至 `900s` 防大单撞墙；超大跨模块任务仍优先 `perf_and_greenfield` 走 `GLM-5.4` `1200s`）。
-  - 默认超时：**`GLM-5.4` `1200s`**、**`DeepSeek-Flash` `600s`（`--hard` 自动 `900s`）**、**`Qwen4-Max` `480s`**；写任务单批严控 **≤ 10 个文件**。
+  - **`DeepSeek-Flash` 选档铁律**：日常 90% 任务**默认稳用 `high`**（默认 `900s` 超时 + `max_turns = 80`，足以覆盖多文件改动与测试套件）；仅在碰到复杂状态机或难缠根因 Bug 时再显式加 `--hard` 升 `max`（自动放宽至 `1200s`；超大跨模块任务仍优先 `perf_and_greenfield` 走 `GLM-5.4` `1200s` + `max_turns = 50` 预算闸门防暴走）。
+  - 默认超时与轮数闸门：**`GLM-5.4` `1200s` / `max_turns=50`**、**`DeepSeek-Flash` `900s`（`--hard` 自动 `1200s`） / `max_turns=80`**、**`Qwen4-Max` `480s` / `max_turns=45`**（可用 `--max-turns N` 单次覆盖）；写任务单批严控 **≤ 10 个文件**。
   - 如需单独调整复核超时请使用 **`--reviewer-timeout`**（避免 `--timeout` 误把主力 Executor 的默认超时截短）。
-  - 遇到 0-turn / 0-credit 上游瞬断（如 `HTTP 502` on `models.list`）会自动退避 `3s` 重试一次，再决定是否切 Fallback，并透出 `errors` 详情；Stage 1 超时切 Fallback 时会自动附带已有改动文件清单与 `git diff --stat` 交棒。
-  - 遥测 `trial_metrics.jsonl` 加锁写入，同时记录 `primary_pass_ok`（零回退零返工）、`total_credits`、分阶段耗时、`inferred_verdict` 与 `version`。
+  - 遇到 0-turn / 0-credit 上游瞬断（如 `HTTP 502` on `models.list`）会自动退避 `3s` 冷重试一次；遇到中途瞬时网络中断（如 `connect EACCES` 且 `resumable=true`）优先同模型同会话 `--resume` 热重试 1 次，避免浪费 fallback；Stage 1 超时或触达 `max_turns` 切 Fallback 时会持久化失败轮次并自动附带已有改动文件清单与 `git diff --stat` 交棒。
+  - 遥测 `trial_metrics.jsonl` 加锁写入，同时记录 `primary_pass_ok`（零回退零返工）、`total_credits`、`permission_denials_count`、`unaccounted_timeout_rounds`、分阶段耗时、`inferred_verdict` 与 `version`。
   - 允许跳过复核的非核心路由同时支持 `--skip-review` 与 `--no-review`（仅在路由 `allow_skip_review=true` 时生效；`scientific_core` / `security_and_review` 仍机械禁止跳过）。
 
 **并发与 `--verify-cmd` 避坑硬规则（实测沉淀）**：
@@ -113,9 +113,9 @@ relaypass-qoder stats --pretty
 relaypass-qoder stats --include-store --days 30 --pretty
 relaypass-qoder stats --store-format markdown --raw --days 30
 
-# 手动清理任务目录：先预览，再按数量或年龄清理
-relaypass-qoder prune --keep-last 20 --dry-run --pretty
-relaypass-qoder prune --older-than-days 7
+# 手动清理任务目录（及可选清理 ~/.qoder/projects 已删除 worktree 的孤儿日志）：先预览，再执行
+relaypass-qoder prune --keep-last 20 --include-qoder-transcripts --dry-run --pretty
+relaypass-qoder prune --older-than-days 7 --include-qoder-transcripts
 
 # 单次关闭任务完成后的自动清理
 relaypass-qoder run --cwd "<repo-path>" --brief "..." --no-auto-prune

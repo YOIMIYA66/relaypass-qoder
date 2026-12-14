@@ -242,6 +242,7 @@ def _extract_partial_stream_telemetry(exc: RelayError, round_dir: Path) -> dict[
         telemetry["stdout_bytes"] = len(raw_text.encode("utf-8"))
 
     parsed_assistant_turns = 0
+    seen_assistant_ids: set[str] = set()
     parsed_tool_calls = 0
     parsed_last_tool: str | None = None
     parsed_denials = 0
@@ -257,8 +258,15 @@ def _extract_partial_stream_telemetry(exc: RelayError, round_dir: Path) -> dict[
             saw_structured_event = True
             event_type = str(event.get("type") or "")
             if event_type in ("assistant", "assistant_message"):
-                parsed_assistant_turns += 1
                 msg = event.get("message")
+                msg_id = msg.get("id") if isinstance(msg, dict) else None
+                if isinstance(msg_id, str) and msg_id.strip():
+                    key = msg_id.strip()
+                    if key not in seen_assistant_ids:
+                        seen_assistant_ids.add(key)
+                        parsed_assistant_turns += 1
+                else:
+                    parsed_assistant_turns += 1
                 if isinstance(msg, dict):
                     content = msg.get("content")
                     if isinstance(content, list):
