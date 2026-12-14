@@ -1216,13 +1216,28 @@ def _save_round_files(round_dir: Path, prompt: str, result: RoundResult) -> str:
     return str(resp_path)
 
 
+def _format_verify_finding(text: str, *, max_chars: int = 2400) -> str:
+    """Keep both command header and failure tail when verify output exceeds finding budget."""
+    if len(text) <= max_chars:
+        return text
+    marker = f"\n... [truncated {len(text) - max_chars} chars] ...\n"
+    budget = max(64, max_chars - len(marker))
+    head_len = int(budget * 0.38)
+    tail_len = budget - head_len
+    return text[:head_len].rstrip() + marker + text[-tail_len:].lstrip()
+
+
 def _format_verify_compact(vr_dict: dict[str, Any] | None) -> tuple[list[dict[str, Any]], str]:
     if not vr_dict:
         return [], ""
     compact: list[dict[str, Any]] = []
     lines: list[str] = []
     for item in vr_dict.get("results") or []:
-        tail = (item.get("stdout_tail") or item.get("stderr_tail") or "").splitlines()
+        tail = [
+            ln.strip()
+            for ln in (item.get("stdout_tail") or item.get("stderr_tail") or "").splitlines()
+            if ln.strip()
+        ]
         summary = tail[-1] if tail else ""
         compact.append({
             "command": item["command"],
@@ -2578,7 +2593,8 @@ def run_task(
                     executor_meta=executor_meta,
                     reviewer_meta=None,
                     touched_files=exec_gate_touched,
-                    findings=[fail_msg[:800]] + ([fix_unavailable_reason] if fix_unavailable_reason else []),
+                    findings=[_format_verify_finding(fail_msg)]
+                    + ([fix_unavailable_reason] if fix_unavailable_reason else []),
                     executor_summary=exec_parsed_summary,
                     error_info=(
                         {"code": "fix_unavailable", "message": fix_unavailable_reason}
@@ -3255,7 +3271,7 @@ def run_task(
                         executor_meta=executor_meta,
                         reviewer_meta=reviewer_meta,
                         touched_files=exec_gate_touched,
-                        findings=[format_verify_failure(vr)[:800]],
+                        findings=[_format_verify_finding(format_verify_failure(vr))],
                         executor_summary=exec_parsed_summary,
                         review_summary=rev_parsed["summary"],
                         inferred_verdict=inferred_v,
