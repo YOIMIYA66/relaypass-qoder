@@ -205,3 +205,6 @@ def test_run_verify_injects_pythonpath_for_flat_layout_python_repo(tmp_path: Pat
     res = ops.run_verify(command_argv=[sys.executable, "-X", "utf8", "-c", "import flatpkg; print(flatpkg.ANSWER)"])
     assert res.exit_code == 0
     assert "77" in res.text
+    # Empty stderr must not append a trailing `--- stderr ---\n<empty>` footer that hides the real last line.
+    assert "<empty>" not in res.text
+    assert [ln.strip() for ln in res.text.splitlines() if ln.strip()][-1] == "77"

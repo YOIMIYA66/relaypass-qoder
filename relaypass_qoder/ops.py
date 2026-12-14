@@ -461,7 +461,14 @@ def _split_command(command: str) -> list[str]:
 
 
 def _verify_body(stdout: str, stderr: str) -> str:
-    return f"\n--- stdout ---\n{stdout or '<empty>'}\n--- stderr ---\n{stderr or '<empty>'}\n"
+    parts: list[str] = []
+    if stdout:
+        parts.append(f"\n--- stdout ---\n{stdout}")
+    if stderr:
+        parts.append(f"\n--- stderr ---\n{stderr}")
+    if not parts:
+        return "\n(no output)\n"
+    return "".join(parts) + "\n"
 
 
 def _outline_block(rel: str, entries: list[tuple[int, str]], truncated: bool, max_symbols: int) -> str:

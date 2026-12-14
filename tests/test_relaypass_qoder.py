@@ -27,6 +27,8 @@ from relaypass_qoder.router import (
     _ContextWindowQoderAdapter,
     _detect_external_brief_paths,
     _format_diff_excerpt,
+    _format_verify_compact,
+    _format_verify_finding,
     _incremental_credits,
     _parse_qoder_review,
     load_trial_stats,
@@ -3005,7 +3007,7 @@ def test_v070_reuses_upstream_relaypass_171_primitives():
     import relaypass_qoder
     from relaypass_qoder import router
 
-    assert relaypass_qoder.__version__ == "0.7.2"
+    assert relaypass_qoder.__version__ == "0.7.3"
     assert router._blocking_findings is extract_blocking_findings
     assert router._capture_text_files is capture_text_files
     assert router._build_incremental_fix_diff is build_incremental_fix_diff
@@ -3606,3 +3608,30 @@ def test_reply_task_inherits_context_window_and_reviewer_hard_from_job(tmp_path:
     )
     assert rep2["status"] == "READY_FOR_COORDINATOR"
     assert ad2.seen == [("DeepSeek-Flash", "high", 1000000), ("Qwen4-Max", "xhigh", 1000000)]
+
+
+def test_format_verify_finding_and_compact_preserve_failure_tail():
+    long_fail = (
+        "Local verification commands failed:\n\n"
+        "Command: `pytest tests/a.py tests/b.py` (exit_code=1)\n"
+        + ("x" * 3500)
+        + "\nFAILED tests/test_core.py::test_important_case - AssertionError: boom"
+    )
+    excerpt = _format_verify_finding(long_fail, max_chars=2400)
+    assert len(excerpt) <= 2450
+    assert "Command: `pytest tests/a.py tests/b.py`" in excerpt
+    assert "... [truncated " in excerpt
+    assert "FAILED tests/test_core.py::test_important_case - AssertionError: boom" in excerpt
+
+    compact, _ = _format_verify_compact({
+        "results": [{
+            "command": "pytest",
+            "passed": False,
+            "exit_code": 1,
+            "timed_out": False,
+            "duration_ms": 100,
+            "stdout_tail": "line 1\nFAILED tests/test_core.py::test_x\n\n   \n",
+            "stderr_tail": "",
+        }]
+    })
+    assert compact[0]["summary"] == "FAILED tests/test_core.py::test_x"
