@@ -26,8 +26,8 @@ You are an independent cross-family reviewer starting with ZERO prior conversati
 
 {prior_review_block}
 ## Required Final Trailer (must appear at the very end, outside code fences)
-If any P0/P1/P2 correctness, security, or requirement defect exists, list each under `## Findings` with `- **P0/P1/P2 — <title>**: <file:line> <evidence>` and set `REVIEW_VERDICT: CHANGES_REQUESTED`.
-Otherwise set `REVIEW_VERDICT: PASS`.
+Always include a `## Findings` section immediately before the trailer (write `- None` when clean). List defects ONLY under `## Findings` with `- **P0/P1/P2 — <title>**: <file:line> <evidence>` (or `- **P3 — <title>**: ...` for non-blocking advisories); do NOT prefix non-defect verification-checklist bullets outside `## Findings` with `P0`/`P1`/`P2`.
+Set `REVIEW_VERDICT: CHANGES_REQUESTED` if any P0/P1/P2 defect is listed under `## Findings`; otherwise set `REVIEW_VERDICT: PASS`.
 
 REVIEW_VERDICT: PASS | CHANGES_REQUESTED | BLOCKED
 REVIEW_SUMMARY: <one concise sentence>

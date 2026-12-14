@@ -169,6 +169,71 @@ def test_contradictory_pass_fails_closed_but_p3_advisory_passes():
     assert advisory["contradictory_pass"] is False
 
 
+def test_parse_qoder_review_scopes_findings_to_explicit_findings_section():
+    from relaypass_qoder.router import _parse_qoder_review
+
+    verified_summary_with_p3 = (
+        "All six files independently inspected. Verification summary:\n\n"
+        "- **P0 commit ordering**: `Invoke-Finalize` matches the specified contract exactly.\n"
+        "- **P1 user-DNS preservation**: avoids false positives on unreadable DNS.\n"
+        "- **P1 pending-record retention**: retains offline GUIDs.\n\n"
+        "## Findings\n"
+        "- **P3 — RollbackCancelled reflects intent when hook is null**: lib.ps1:2377 advisory only.\n\n"
+        "REVIEW_VERDICT: PASS\n"
+        "REVIEW_SUMMARY: All fixes and regressions verified.\n"
+        "RELAY_REASON:\n"
+    )
+    parsed = _parse_qoder_review(verified_summary_with_p3)
+    assert parsed["verdict"] == "PASS"
+    assert parsed["contradictory_pass"] is False
+    assert parsed["inferred"] is False
+    assert parsed["blocking_findings"] == []
+    assert parsed["findings"] == [
+        "- **P3 — RollbackCancelled reflects intent when hook is null**: lib.ps1:2377 advisory only."
+    ]
+
+    empty_findings = _parse_qoder_review(
+        "## Verification\n"
+        "- **P0 fix**: confirmed.\n"
+        "## Findings\n"
+        "- None\n"
+        "REVIEW_VERDICT: PASS\n"
+        "REVIEW_SUMMARY: Clean.\n"
+    )
+    assert empty_findings["verdict"] == "PASS"
+    assert empty_findings["contradictory_pass"] is False
+    assert empty_findings["findings"] == []
+
+    real_blocking_in_section = _parse_qoder_review(
+        "## Verification\n- All tests pass.\n"
+        "## Findings\n"
+        "### Blocking Findings\n"
+        "- **P1 — Missing guard**: src/app.py:12\n"
+        "### Advisory Notes\n"
+        "- **P3 — Minor rename**: src/app.py:30\n"
+        "## Next Steps\n- **P0 checklist item**: unrelated.\n"
+        "REVIEW_VERDICT: PASS\n"
+        "REVIEW_SUMMARY: Looks fine.\n"
+    )
+    assert real_blocking_in_section["verdict"] == "CHANGES_REQUESTED"
+    assert real_blocking_in_section["contradictory_pass"] is True
+    assert real_blocking_in_section["blocking_findings"] == ["- **P1 — Missing guard**: src/app.py:12"]
+    assert real_blocking_in_section["findings"] == [
+        "- **P1 — Missing guard**: src/app.py:12",
+        "- **P3 — Minor rename**: src/app.py:30",
+    ]
+
+    fenced_heading = _parse_qoder_review(
+        "```markdown\n## Findings\n- None\n```\n"
+        "- **P1 — Unfenced defect**: src/app.py:9\n"
+        "REVIEW_VERDICT: PASS\n"
+        "REVIEW_SUMMARY: ok\n"
+    )
+    assert fenced_heading["verdict"] == "CHANGES_REQUESTED"
+    assert fenced_heading["contradictory_pass"] is True
+    assert fenced_heading["blocking_findings"] == ["- **P1 — Unfenced defect**: src/app.py:9"]
+
+
 def test_null_verified_effort_fails_even_without_warnings():
     from relaypass_qoder.router import _verify_effort_post_round
 
@@ -3007,7 +3072,7 @@ def test_v070_reuses_upstream_relaypass_171_primitives():
     import relaypass_qoder
     from relaypass_qoder import router
 
-    assert relaypass_qoder.__version__ == "0.7.3"
+    assert relaypass_qoder.__version__ == "0.7.4"
     assert router._blocking_findings is extract_blocking_findings
     assert router._capture_text_files is capture_text_files
     assert router._build_incremental_fix_diff is build_incremental_fix_diff

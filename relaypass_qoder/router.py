@@ -31,6 +31,7 @@ from relaypass.core import (
     RelayError,
     RoundResult,
     extract_blocking_findings,
+    extract_findings,
     parse_turn_response,
     utc_now,
 )
@@ -89,7 +90,11 @@ _VERDICT_RE = re.compile(
     r"^\s*(?:[-*]\s*)?(?:\*\*|`)?(REVIEW_VERDICT|REVIEW_SUMMARY|RELAY_REASON)(?:\*\*|`)?\s*[:：]\s*(.+?)\s*$",
     re.IGNORECASE,
 )
-_FINDING_RE = re.compile(r"^\s*[-*]\s*(?:\*\*)?(P[0-3]|BLOCKER|HIGH|MEDIUM)\b.*", re.IGNORECASE)
+_FINDINGS_HEADING_RE = re.compile(
+    r"^\s{0,3}(#{1,6})\s+(?:(?:review|blocking|advisory|new|remaining|open)\s+)?findings\b",
+    re.IGNORECASE,
+)
+_ANY_HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+\S")
 _SINGLE_VERDICT_RE = re.compile(r"^(PASS|CHANGES_REQUESTED|FAIL|BLOCKED)[.,;:!?]?$", re.IGNORECASE)
 # Resume failures on a stale/mismatched native session are safe to degrade to a cold start.
 SESSION_RESUME_CODES = frozenset({"qoder_session_mismatch", "qoder_session_invalid"})
@@ -655,10 +660,16 @@ _blocking_findings = extract_blocking_findings
 def _parse_qoder_review(text: str) -> dict[str, Any]:
     """Parse Stage 2 review verdict (PASS / CHANGES_REQUESTED / BLOCKED) ignoring fenced code blocks.
 
-    Fails closed to CHANGES_REQUESTED when no explicit verdict trailer is emitted.
+    When an explicit Findings heading (`## Findings`, `### Review Findings`, etc.) appears outside code
+    fences, findings are extracted only from that section so verified-checklist bullets earlier in the
+    summary never trigger false-positive contradictory-PASS overrides. Fails closed to
+    CHANGES_REQUESTED when no explicit verdict trailer is emitted.
     """
     found: dict[str, str] = {}
-    findings: list[str] = []
+    visible_lines: list[str] = []
+    scoped_lines: list[str] = []
+    has_findings_section = False
+    section_level: int | None = None
     fence_char = ""
     fence_len = 0
     for line in (text or "").splitlines():
@@ -673,11 +684,23 @@ def _parse_qoder_review(text: str) -> dict[str, Any]:
                 continue
         if fence_char:
             continue
-        if _FINDING_RE.match(line):
-            findings.append(line.strip())
+        visible_lines.append(line)
         m = _VERDICT_RE.match(line)
         if m:
             found[m.group(1).upper()] = m.group(2).strip().strip("`")
+        hm = _ANY_HEADING_RE.match(line)
+        if section_level is not None and hm and len(hm.group(1)) <= section_level:
+            section_level = None
+        if section_level is None:
+            fh = _FINDINGS_HEADING_RE.match(line)
+            if fh:
+                has_findings_section = True
+                section_level = len(fh.group(1))
+                continue
+        if section_level is not None and not hm:
+            scoped_lines.append(line)
+
+    findings = extract_findings("\n".join(scoped_lines if has_findings_section else visible_lines))
 
     summary = found.get("REVIEW_SUMMARY") or ""
     reason = found.get("RELAY_REASON") or ""
