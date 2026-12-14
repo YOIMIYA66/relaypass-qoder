@@ -33,7 +33,8 @@ from .config import (
     load_profile,
     resolve_max_concurrent,
 )
-from .prune import prune_jobs, prune_qoder_orphan_transcripts
+from .ops import WorkspaceOps, parse_read_spec
+from .prune import prune_jobs, prune_qoder_orphan_logs, prune_qoder_orphan_transcripts
 from .router import load_trial_stats, reply_task, run_task
 
 STATUS_EXIT_CODES: dict[str, int] = {
@@ -175,6 +176,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override the Qoder projects directory (default: $QODER_CONFIG_DIR/projects or ~/.qoder/projects)",
     )
+    p_prune.add_argument(
+        "--qoder-config-dir",
+        type=Path,
+        default=None,
+        help="Override the Qoder config directory for session/run log pruning (default: $QODER_CONFIG_DIR or ~/.qoder)",
+    )
+    p_prune.add_argument(
+        "--keep-last-runs",
+        type=_non_negative_int,
+        default=50,
+        help="Keep the newest N Qoder run log directories even when stale (default: 50)",
+    )
     p_prune.add_argument("--pretty", action="store_true")
 
     # run
@@ -225,6 +238,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip Stage 2 review (only on allowed non-core routes)",
     )
     p_run.add_argument("--worktree", action="store_true", help="Run edit routes inside an isolated git worktree")
+    p_run.add_argument(
+        "--worktree-mode",
+        choices=("never", "auto", "always"),
+        default=None,
+        help="Worktree isolation policy: never (in-place), auto (isolate on default branch/peer writers), always",
+    )
+    p_run.add_argument(
+        "--protect-default-branch",
+        action="store_true",
+        default=None,
+        help="Refuse in-place edits on main/master when worktree isolation is not used",
+    )
     p_run.add_argument("--allow-non-git", action="store_true", help="Allow running in a non-git directory")
     p_run.add_argument("--no-auto-prune", action="store_true", help="Disable post-run job retention pruning")
     p_run.add_argument(
@@ -307,6 +332,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_reply.add_argument("-q", "--quiet", action="store_true", help="Suppress stderr progress lines")
     p_reply.add_argument("--pretty", action="store_true", help="Pretty-print JSON output")
+
+    # ops (sandboxed pure-CLI token-efficiency toolkit)
+    p_ops = sub.add_parser("ops", help="Sandboxed workspace-jailed read, outline, and verify CLI helpers")
+    ops_sub = p_ops.add_subparsers(dest="ops_command", required=True)
+
+    p_ops_read = ops_sub.add_parser("read", help="Batch-read numbered file ranges (path[:start-end])")
+    p_ops_read.add_argument("--cwd", type=Path, default=Path.cwd())
+    p_ops_read.add_argument("--deny", action="append", default=[], help="Forbidden path glob (repeatable)")
+    p_ops_read.add_argument("--max-bytes", type=_positive_int, default=64000)
+    p_ops_read.add_argument("specs", nargs="+", help="File specs: path, path:line, or path:start-end")
+
+    p_ops_outline = ops_sub.add_parser("outline", help="AST/regex symbol outline for workspace files")
+    p_ops_outline.add_argument("--cwd", type=Path, default=Path.cwd())
+    p_ops_outline.add_argument("--deny", action="append", default=[], help="Forbidden path glob (repeatable)")
+    p_ops_outline.add_argument("--max-symbols", type=_positive_int, default=200)
+    p_ops_outline.add_argument("paths", nargs="+", help="Relative workspace file paths to outline")
+
+    p_ops_verify = ops_sub.add_parser(
+        "verify",
+        help="Run a verification command with auto PYTHONPATH=src, PYTHONUTF8=1, and bounded output",
+    )
+    p_ops_verify.add_argument("--cwd", type=Path, default=Path.cwd())
+    p_ops_verify.add_argument("--deny", action="append", default=[], help="Forbidden path glob (repeatable)")
+    p_ops_verify.add_argument("--verify-cmd", action="append", default=[], help="Whitelisted verify command")
+    p_ops_verify.add_argument("--index", type=_non_negative_int, default=0, help="Whitelist command index")
+    p_ops_verify.add_argument("--extra-pytest-target", default=None)
+    p_ops_verify.add_argument("--timeout", type=_positive_int, default=300)
+    p_ops_verify.add_argument("--max-chars", type=_positive_int, default=12000)
+    p_ops_verify.add_argument("cmd", nargs=argparse.REMAINDER, help="Direct command after `--`")
 
     return parser
 
@@ -428,14 +482,28 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=bool(args.dry_run),
             )
             if args.include_qoder_transcripts:
+                qoder_dir = args.qoder_config_dir
+                if qoder_dir is None and args.qoder_projects_dir is not None:
+                    qoder_dir = args.qoder_projects_dir.parent
+                projects_dir = args.qoder_projects_dir
+                if projects_dir is None and qoder_dir is not None:
+                    projects_dir = qoder_dir / "projects"
+                state = args.state_dir or default_state_dir()
                 result["qoder_transcripts"] = prune_qoder_orphan_transcripts(
-                    args.qoder_projects_dir,
-                    state_dir=args.state_dir or default_state_dir(),
+                    projects_dir,
+                    state_dir=state,
                     dry_run=bool(args.dry_run),
+                )
+                result["qoder_logs"] = prune_qoder_orphan_logs(
+                    qoder_dir,
+                    state_dir=state,
+                    dry_run=bool(args.dry_run),
+                    keep_last_runs=args.keep_last_runs,
                 )
             _emit(result, pretty=pretty)
             transcript_errors = bool((result.get("qoder_transcripts") or {}).get("errors"))
-            return 1 if result["errors"] or transcript_errors else 0
+            log_errors = bool((result.get("qoder_logs") or {}).get("errors"))
+            return 1 if result["errors"] or transcript_errors or log_errors else 0
 
         if args.command == "run":
             brief = _read_brief(args.brief, args.brief_file)
@@ -459,6 +527,8 @@ def main(argv: list[str] | None = None) -> int:
                 block_secrets=bool(args.block_secrets),
                 skip_review=bool(args.skip_review),
                 use_worktree=bool(args.worktree),
+                worktree_mode=args.worktree_mode,
+                protect_default_branch=args.protect_default_branch,
                 allow_non_git=bool(args.allow_non_git),
                 auto_prune=False if args.no_auto_prune else None,
                 timeout_override=args.timeout,
@@ -497,6 +567,35 @@ def main(argv: list[str] | None = None) -> int:
             )
             _emit(report, pretty=pretty)
             return STATUS_EXIT_CODES.get(str(report.get("status") or ""), 1)
+
+        if args.command == "ops":
+            if not Path(args.cwd).is_dir():
+                raise RelayError("invalid_cwd", f"Workspace directory does not exist: {args.cwd}")
+            if args.ops_command == "read":
+                ops = WorkspaceOps(Path(args.cwd), deny_globs=list(args.deny))
+                res = ops.batch_read([parse_read_spec(s) for s in args.specs], max_total_bytes=args.max_bytes)
+                print(res.text)
+                return res.exit_code
+            if args.ops_command == "outline":
+                ops = WorkspaceOps(Path(args.cwd), deny_globs=list(args.deny))
+                res = ops.repo_outline(list(args.paths), max_symbols=args.max_symbols)
+                print(res.text)
+                return res.exit_code
+            if args.ops_command == "verify":
+                raw_cmd = list(args.cmd or [])
+                if raw_cmd and raw_cmd[0] == "--":
+                    raw_cmd = raw_cmd[1:]
+                ops = WorkspaceOps(Path(args.cwd), deny_globs=list(args.deny), verify_cmds=list(args.verify_cmd))
+                res = ops.run_verify(
+                    command_index=args.index,
+                    command_argv=raw_cmd if raw_cmd else None,
+                    extra_pytest_target=args.extra_pytest_target,
+                    timeout=args.timeout,
+                    max_chars=args.max_chars,
+                )
+                print(res.text)
+                return res.exit_code
+            raise RelayError("unknown_command", f"Unsupported ops subcommand: {args.ops_command}")
 
         raise RelayError("unknown_command", f"Unsupported command: {args.command}")
     except RelayError as exc:

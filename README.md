@@ -85,11 +85,11 @@ Route coding, audit, research, frontend, and scientific tasks across three empir
 
 ### Verified Model Tiers (`relaypass_qoder/profiles/qoder-cn-flagships.toml`)
 
-| Model | Role | Default Effort | `--hard` Effort | Supported Efforts | Timeout | Notes |
+| Model | Role | Default Effort | `--hard` Effort | Supported Efforts | Timeout / `max_turns` | Notes |
 | :--- | :--- | :---: | :---: | :--- | :---: | :--- |
-| **`DeepSeek-Flash`** | Daily primary executor | `high` | `max` | `["high", "max"]` | `900s` (`1200s` on `--hard`) | Best daily value; default `high` handles 90% of scoped tasks cleanly; use `--hard` for complex state machines/bugs |
-| **`GLM-5.4`** | Heavy refactor, greenfield, audit & scientific core | `high` | `high` *(locked)* | `["high"]` | `1200s` | Strictly locked to `high` to prevent marathon-thinking stalls |
-| **`Qwen4-Max`** | Primary read-only reviewer & spec explorer | `high` | `xhigh` | `["high", "xhigh"]` | `480s` | Fast, disciplined read-only cross-family review (`--reviewer-hard` promotes to `xhigh`) |
+| **`DeepSeek-Flash`** | Daily primary executor | `high` | `max` | `["high", "max"]` | `900s` (`1200s` `--hard`) / `95` | Best daily value; default `high` handles 90% of scoped tasks & single-module greenfield cleanly; use `--hard` for complex state machines/bugs |
+| **`GLM-5.4`** | Heavy refactor, greenfield, audit & scientific core | `high` | `high` *(locked)* | `["high"]` | `1200s` / `95` | Strictly locked to `high` to prevent marathon-thinking stalls; `max_turns=95` protects deep refactors |
+| **`Qwen4-Max`** | Primary read-only reviewer & spec explorer | `high` | `xhigh` | `["high", "xhigh"]` | `480s` / `45` | Fast, disciplined read-only cross-family review (`--reviewer-hard` promotes to `xhigh`) |
 
 > [!NOTE]
 > Any model outside this allowlist, any opaque alias (`Auto`, `Ultimate`, `Fast`, `Efficient`, etc.), or any reasoning effort that degrades to `null`/another tier in Qoder's native session transcript fails loudly (`model_not_allowed` / `unsupported_effort` / `effort_downgraded`).
@@ -139,6 +139,12 @@ Does the task modify repository files?
    - Shared `extract_blocking_findings` / `capture_text_files` / `build_incremental_fix_diff` primitives
    - Native `QoderAdapter` partial timeout telemetry (`assistant_turns` / `tool_calls` / `last_tool` / `stdout_bytes`) and `max_turns` streaming brake
    - `relaypass stats` `start` / `reply` rework telemetry
+8. **Log-Driven Reliability, Pruning & Pure-CLI `ops` Toolkit** — Distilled from 100+ real local runs:
+   - Calibrated `max_turns` (`DeepSeek-Flash=95`, `GLM-5.4=95`, `Qwen4-Max=45`) and 32K reviewer diff cap with explicit truncation markers
+   - Hardened `executor.md` (`PYTHONPATH=src` worktree hygiene, parallel read-only batching, no Bash read/search or `sleep` polling) + non-blocking preflight warnings on out-of-workspace brief paths
+   - Smart `--worktree-mode {never,auto,always}` and `--protect-default-branch` (isolates default branch & peer writers without double-nesting pre-created task worktrees)
+   - Full `~/.qoder` orphan & log pruning (`prune --include-qoder-transcripts` covers `projects/` including stale empty dirs, orphan `logs/sessions/`, stale `logs/runs/`, `file-history/`, and `tmp/`, with `auto_prune_qoder_orphans = true`)
+   - Sandboxed pure-CLI `relaypass-qoder ops {read, outline, verify}` toolkit (workspace path jail, `--deny` enforcement, Python AST + regex outline, auto `PYTHONPATH=src` & bounded output truncation — zero MCP daemon overhead)
 
 ---
 

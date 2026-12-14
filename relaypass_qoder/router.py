@@ -65,7 +65,11 @@ from .config import (
     resolve_route,
     validate_model_allowed,
 )
-from .prune import prune_jobs
+from .prune import (
+    prune_jobs,
+    prune_qoder_orphan_logs,
+    prune_qoder_orphan_transcripts,
+)
 
 # Errors eligible for 1 fallback switch (runtime / upstream availability / truncation / timeout).
 # Policy, effort-downgrade, tool-leak, and safety-gate errors NEVER silently fall back.
@@ -154,6 +158,175 @@ def _run_round_accepts(adapter: BackendAdapter, parameter: str) -> bool:
     if parameter in params:
         return True
     return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+try:  # Optional forward-compatible resolver; relaypass 1.7.1 has no such helper.
+    from relaypass.policy import resolve_worktree_decision as _upstream_worktree_decision
+except ImportError:  # pragma: no cover - expected on relaypass 1.7.1
+    _upstream_worktree_decision = None
+
+_DIFF_MAX_CHARS = 32000
+_EXTERNAL_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s\"'<>|,;)]*"  # Windows drive-absolute path
+    r"|(?<![\w:/])/(?:tmp|Users|home|var|etc|opt)/[^\s\"'<>|,;)]*"  # POSIX well-known roots
+)
+_EXTERNAL_PATH_TRAILING = ".,;:)]}\"'"
+_TRUNCATION_MARKER_PREFIX = "\n... [diff truncated: showing "
+
+
+def _format_diff_excerpt(diff_text: str, *, max_chars: int = _DIFF_MAX_CHARS) -> str:
+    """Cap a diff excerpt and append an explicit, countable truncation marker."""
+    if _TRUNCATION_MARKER_PREFIX in diff_text or len(diff_text) <= max_chars:
+        return diff_text
+    return (
+        diff_text[:max_chars]
+        + f"{_TRUNCATION_MARKER_PREFIX}{max_chars:,} / {len(diff_text):,} chars — "
+        "inspect remaining touched files directly via Read]"
+    )
+
+
+def _path_inside(path: Path, root: Path) -> bool:
+    try:
+        resolved = path.expanduser().resolve()
+        root_resolved = root.resolve()
+    except (OSError, RuntimeError):
+        return False
+    return resolved == root_resolved or root_resolved in resolved.parents
+
+
+def _detect_external_brief_paths(brief: str, cwd: Path) -> list[str]:
+    """Find absolute paths referenced by a brief that live outside the workspace.
+
+    URLs and paths resolving inside ``cwd`` are ignored; results are deduplicated and capped.
+    """
+    found: list[str] = []
+    seen: set[str] = set()
+    text = brief or ""
+    for match in _EXTERNAL_PATH_RE.finditer(text):
+        raw = match.group(0).rstrip(_EXTERNAL_PATH_TRAILING)
+        if not raw or raw in seen:
+            continue
+        window = text[max(0, match.start() - 8) : match.start() + len(raw)]
+        if "://" in window or raw.startswith("//"):
+            continue
+        if _path_inside(Path(raw), cwd):
+            continue
+        seen.add(raw)
+        found.append(raw)
+        if len(found) >= 10:
+            break
+    return found
+
+
+def _git_stdout(cwd: Path, *args: str) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return (proc.stdout or "").strip() or None
+
+
+def _is_git_worktree_repo(cwd: Path) -> bool:
+    return _git_stdout(cwd, "rev-parse", "--is-inside-work-tree") == "true"
+
+
+def _current_branch(cwd: Path) -> str | None:
+    return _git_stdout(cwd, "rev-parse", "--abbrev-ref", "HEAD")
+
+
+def _default_branch_names(cwd: Path) -> set[str]:
+    names = {"main", "master"}
+    sym = _git_stdout(cwd, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+    if sym:
+        names.add(sym.rsplit("/", 1)[-1])
+    return names
+
+
+def _is_default_branch(cwd: Path) -> bool:
+    branch = _current_branch(cwd)
+    if not branch or branch == "HEAD":
+        return False
+    return branch in _default_branch_names(cwd)
+
+
+def _is_linked_worktree(cwd: Path) -> bool:
+    if (cwd / ".git").is_file():
+        return True
+    git_dir = _git_stdout(cwd, "rev-parse", "--git-dir")
+    common_dir = _git_stdout(cwd, "rev-parse", "--git-common-dir")
+    if not git_dir or not common_dir:
+        return False
+    try:
+        return Path(git_dir).resolve() != Path(common_dir).resolve()
+    except (OSError, RuntimeError):
+        return False
+
+
+def _cwd_key(cwd: Path) -> str:
+    try:
+        norm = str(cwd.resolve())
+    except (OSError, RuntimeError):
+        norm = str(cwd)
+    return norm.casefold() if os.name == "nt" or sys.platform == "darwin" else norm
+
+
+def _has_peer_writer(store: JobStore, rid: str, cwd: Path) -> bool:
+    """Detect a live peer worker on the same checkout.
+
+    Slot presence is authoritative, not allow-glob contents: unrestricted workers
+    registered without --allow contribute an empty glob list.
+    """
+    try:
+        key = _cwd_key(cwd)
+        for other_id, slot in store.active_slots().items():
+            if other_id == rid or not isinstance(slot, dict):
+                continue
+            if slot.get("role") == "worker" and slot.get("cwd_key") == key:
+                return True
+        return False
+    except Exception:  # noqa: BLE001 -- peer probing is advisory only
+        return False
+
+
+def _resolve_should_isolate(
+    *, mode: str, source_cwd: Path, store: JobStore, rid: str
+) -> tuple[bool, str]:
+    """Resolve whether to create an isolated worktree for an edit route."""
+    if mode == "never":
+        return False, "disabled"
+    if mode == "always":
+        return True, "forced"
+    peer_writer = _has_peer_writer(store, rid, source_cwd)
+    if _upstream_worktree_decision is not None:  # pragma: no cover - absent on 1.7.1
+        try:
+            should_isolate, reason = _upstream_worktree_decision(
+                source_cwd,
+                worktree_mode=mode,
+                has_peer_writer=peer_writer,
+                role="worker",
+            )
+            return bool(should_isolate), str(reason or "upstream")
+        except Exception:  # noqa: BLE001, S110 -- fall back to the local resolver
+            pass
+    if not _is_git_worktree_repo(source_cwd):
+        return False, "non_git"
+    if peer_writer:
+        return True, "peer_writer"
+    if _is_default_branch(source_cwd):
+        return True, "default_branch"
+    if _is_linked_worktree(source_cwd):
+        return False, "already_linked_worktree"
+    return False, "task_branch"
 
 
 _NETWORK_DROP_MARKERS = (
@@ -561,7 +734,7 @@ def _build_rereview_resume_prompt(
         "### Executor Fix Summary\n"
         f"{fix_summary or '(none)'}\n\n"
         "### Incremental Fix Diff (changes made during this fix round only)\n"
-        f"{_fence_block((fix_diff or '(no textual diff available)').strip()[:14000], 'diff')}\n\n"
+        f"{_fence_block(_format_diff_excerpt((fix_diff or '(no textual diff available)').strip()), 'diff')}\n\n"
         "### Updated Local Verification Results\n"
         f"{_fence_block((verify_summary or '(no local verification commands configured)').strip()[:4000])}\n\n"
         "## Strict Anti-Goalpost-Shifting Rule\n"
@@ -714,7 +887,7 @@ def _build_reviewer_prompt(
         brief=brief.strip(),
         executor_report=_fence_block((executor_report or "").strip()[:8000]),
         files_txt=files_txt,
-        diff_block=_fence_block((diff_excerpt or "(no diff)").strip()[:14000], "diff"),
+        diff_block=_fence_block(_format_diff_excerpt((diff_excerpt or "(no diff)").strip()), "diff"),
         verify_summary=_fence_block((verify_summary or "(no local verification commands configured)").strip()[:4000]),
         prior_review_block=prior_review_block,
     )
@@ -1014,6 +1187,8 @@ def run_task(
     block_secrets: bool = False,
     skip_review: bool = False,
     use_worktree: bool = False,
+    worktree_mode: str | None = None,
+    protect_default_branch: bool | None = None,
     allow_non_git: bool = False,
     auto_prune: bool | None = None,
     timeout_override: int | None = None,
@@ -1043,6 +1218,28 @@ def run_task(
     profile = load_profile(profile_path)
     route = resolve_route(profile, task_type)
     effective_auto_prune = profile.policy.auto_prune if auto_prune is None else bool(auto_prune)
+
+    if worktree_mode is not None and worktree_mode not in ("never", "auto", "always"):
+        raise RelayError(
+            "invalid_args",
+            f"worktree_mode must be one of 'never', 'auto', 'always'; got {worktree_mode!r}",
+        )
+    if use_worktree and worktree_mode == "never":
+        raise RelayError("conflicting_args", "use_worktree=True conflicts with worktree_mode='never'")
+    effective_worktree_mode = (
+        worktree_mode
+        if worktree_mode is not None
+        else ("always" if use_worktree else profile.policy.worktree_mode)
+    )
+    effective_protect_default_branch = (
+        profile.policy.protect_default_branch
+        if protect_default_branch is None
+        else bool(protect_default_branch)
+    )
+    preflight_paths = _detect_external_brief_paths(brief, source_cwd)
+    preflight_warnings = [
+        f"brief references external path outside cwd: {path}" for path in preflight_paths
+    ]
 
     # Hard guard: scientific_core and security_and_review may NEVER skip independent review.
     if skip_review and not route.allow_skip_review:
@@ -1147,11 +1344,21 @@ def run_task(
     # Worktree only applies to fresh write-route runs; replies always operate in the recorded job cwd.
     worktree_info: dict[str, str] | None = None
     exec_cwd = source_cwd
-    if not reply_mode and use_worktree and route.permission_mode == "edit":
-        wt_path = store.root / "worktrees" / rid
-        worktree_info = create_worktree(source_cwd, wt_path)
-        exec_cwd = Path(worktree_info["worktree_path"])
-        _progress(quiet, f"created isolated worktree at {exec_cwd}")
+    if not reply_mode and route.permission_mode == "edit":
+        should_isolate, worktree_reason = _resolve_should_isolate(
+            mode=effective_worktree_mode, source_cwd=source_cwd, store=store, rid=rid
+        )
+        if effective_protect_default_branch and not should_isolate and _is_default_branch(source_cwd):
+            raise RelayError(
+                "default_branch_protected",
+                f"protect_default_branch is enabled but worktree_mode={effective_worktree_mode!r} "
+                f"resolves to in-place edits on the default branch of {source_cwd}.",
+            )
+        if should_isolate:
+            wt_path = store.root / "worktrees" / rid
+            worktree_info = create_worktree(source_cwd, wt_path)
+            exec_cwd = Path(worktree_info["worktree_path"])
+            _progress(quiet, f"created isolated worktree at {exec_cwd} ({worktree_reason})")
     if reply_mode:
         assert _reply_job is not None
         report_source_cwd = _reply_job.get("source_cwd")
@@ -1648,6 +1855,7 @@ def run_task(
             ),
             "review_pass_first_try": bool(review_status == "PASS" and fix_rounds == 0),
             "error": error_info,
+            "preflight_warnings": list(preflight_warnings),
             "artifacts": {
                 "run_dir": str(run_dir),
                 "executor_log": executor_log,
@@ -1819,6 +2027,14 @@ def run_task(
                 "last_error": None,
             }
             store.create_job(job_record)
+
+        if preflight_paths:
+            _progress(
+                quiet,
+                "preflight warning: brief references external path(s) outside cwd: "
+                + ", ".join(preflight_paths),
+            )
+            _emit_phase("external_brief_paths_warning", paths=list(preflight_paths))
 
         # ---------------- Stage 1: Executor (with at most 1 fallback) ----------------
         if reply_mode:
@@ -2296,7 +2512,13 @@ def run_task(
         while True:
             assert route.reviewer is not None and rev_eff_primary is not None
             review_iteration += 1
-            diff_excerpt = git_diff_excerpt(exec_cwd, exec_gate_touched) if exec_gate_touched else ""
+            diff_excerpt = (
+                _format_diff_excerpt(
+                    git_diff_excerpt(exec_cwd, exec_gate_touched, max_chars=_DIFF_MAX_CHARS + 1)
+                )
+                if exec_gate_touched
+                else ""
+            )
             _, verify_txt = _format_verify_compact(last_verify_dict)
             before_stage2 = capture_snapshot(exec_cwd, audit_logs=audit_list, deny_globs=deny_list)
             stage2_peer_globs: set[str] = set(store.peer_worker_allow_globs(rid, cwd=exec_cwd))
@@ -2918,7 +3140,11 @@ def run_task(
                     ),
                 )
 
-            fix_diff_excerpt = _build_incremental_fix_diff(pre_fix_texts, exec_cwd, exec_gate_touched)
+            fix_diff_excerpt = _format_diff_excerpt(
+                _build_incremental_fix_diff(
+                    pre_fix_texts, exec_cwd, exec_gate_touched, max_chars=_DIFF_MAX_CHARS + 1
+                )
+            )
 
             # Re-verify locally after fix before re-reviewing (edit routes only)
             if route.permission_mode == "edit" and verify_list:
@@ -3000,6 +3226,7 @@ def run_task(
                 "failed_credits": failed_credits_sum if has_failed_credits else None,
                 "failed_duration_ms": failed_duration_ms,
                 "error": error_info,
+                "preflight_warnings": list(preflight_warnings),
             }
             try:
                 _append_trial_metric(tlog, error_report)
@@ -3027,6 +3254,12 @@ def run_task(
                     )
             except Exception as exc:  # noqa: BLE001 -- pruning must never break a finished run
                 _progress(quiet, f"warning: auto-prune failed: {exc}")
+        if effective_auto_prune and profile.policy.auto_prune_qoder_orphans:
+            try:
+                prune_qoder_orphan_transcripts(state_dir=store.root)
+                prune_qoder_orphan_logs(state_dir=store.root)
+            except Exception as exc:  # noqa: BLE001 -- cleanup must never fail a completed run
+                _progress(quiet, f"warning: qoder orphan prune failed: {exc}")
 
 
 def reply_task(

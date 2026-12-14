@@ -15,6 +15,7 @@ FORBIDDEN_OPAQUE_ALIASES = frozenset(
     {"Auto", "Ultimate", "Fast", "Efficient", "Sonus", "Cantus", "极致", "快速", "经济"}
 )
 VALID_PERMISSION_MODES = frozenset({"read_only", "edit"})
+VALID_WORKTREE_MODES = frozenset({"never", "auto", "always"})
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,9 @@ class PolicySpec:
     auto_prune: bool = True
     prune_keep_last: int = 20
     prune_max_age_days: int = 7
+    auto_prune_qoder_orphans: bool = False
+    worktree_mode: str = "never"
+    protect_default_branch: bool = False
 
 
 @dataclass(frozen=True)
@@ -125,6 +129,16 @@ def _require_str(val: Any, name: str, source: Path) -> str:
     return val.strip()
 
 
+def _require_choice(val: Any, name: str, source: Path, choices: frozenset[str]) -> str:
+    chosen = _require_str(val, name, source)
+    if chosen not in choices:
+        raise RelayError(
+            "profile_invalid_mode",
+            f"{name}={chosen!r} in {source} must be one of {sorted(choices)}",
+        )
+    return chosen
+
+
 def load_profile(profile_path: Path | None = None) -> QoderProfile:
     path = (profile_path.expanduser().resolve() if profile_path else default_profile_path())
     if not path.is_file():
@@ -165,6 +179,15 @@ def load_profile(profile_path: Path | None = None) -> QoderProfile:
         ),
         prune_max_age_days=_require_int(
             pol_raw.get("prune_max_age_days", 7), "policy.prune_max_age_days", path, minimum=0
+        ),
+        auto_prune_qoder_orphans=_require_bool(
+            pol_raw.get("auto_prune_qoder_orphans", False), "policy.auto_prune_qoder_orphans", path
+        ),
+        worktree_mode=_require_choice(
+            pol_raw.get("worktree_mode", "never"), "policy.worktree_mode", path, VALID_WORKTREE_MODES
+        ),
+        protect_default_branch=_require_bool(
+            pol_raw.get("protect_default_branch", False), "policy.protect_default_branch", path
         ),
     )
 
