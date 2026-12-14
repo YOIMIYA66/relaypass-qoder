@@ -21,8 +21,10 @@ from relaypass_qoder.config import (
 )
 from relaypass_qoder.router import (
     _blocking_findings,
+    _build_executor_prompt,
     _build_fix_feedback,
     _build_reviewer_prompt,
+    _ContextWindowQoderAdapter,
     _detect_external_brief_paths,
     _format_diff_excerpt,
     _incremental_credits,
@@ -3003,7 +3005,7 @@ def test_v070_reuses_upstream_relaypass_171_primitives():
     import relaypass_qoder
     from relaypass_qoder import router
 
-    assert relaypass_qoder.__version__ == "0.7.0"
+    assert relaypass_qoder.__version__ == "0.7.1"
     assert router._blocking_findings is extract_blocking_findings
     assert router._capture_text_files is capture_text_files
     assert router._build_incremental_fix_diff is build_incremental_fix_diff
@@ -3241,3 +3243,244 @@ def test_protect_default_branch_rejects_in_place_default_edits(tmp_path: Path):
         )
 
     assert exc.value.code == "default_branch_protected"
+
+
+def test_cli_routes_exposes_policy_worktree_orphan_prune_and_context_window(
+    capsys: pytest.CaptureFixture[str],
+):
+    rc = cli_main(["routes"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["policy"]["auto_prune_qoder_orphans"] is True
+    assert out["policy"]["worktree_mode"] == "never"
+    assert out["policy"]["protect_default_branch"] is False
+    assert out["models"]["DeepSeek-Flash"]["context_window"] == 400000
+    assert out["models"]["Qwen4-Max"]["context_window"] == 400000
+    assert out["models"]["GLM-5.4"]["context_window"] is None
+
+
+def test_reviewer_and_executor_prompts_forbid_external_cwd_reads():
+    profile = load_profile()
+    route = profile.routes["backend_and_debug"]
+    reviewer_prompt = _build_reviewer_prompt(
+        "Fix add()",
+        route=route,
+        round_index=1,
+        executor_report="done",
+        touched_files=["src/app.py"],
+        diff_excerpt="",
+        verify_summary="",
+    )
+    executor_prompt = _build_executor_prompt(
+        "Fix add()",
+        route=route,
+        round_index=1,
+        allow_globs=["src/app.py"],
+        deny_globs=[],
+        audit_logs=[],
+        forbid_commit=True,
+    )
+    assert "NEVER call `Read`, `Glob`, or `Grep` on external paths outside `cwd`" in reviewer_prompt
+    assert "site-packages" in reviewer_prompt
+    assert "targeting external paths outside `cwd`" in executor_prompt
+    assert "site-packages" in executor_prompt
+
+
+def test_context_window_qoder_adapter_injects_flag_validates_and_restores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from relaypass.adapters.qoder import QoderAdapter
+
+    adapter = _ContextWindowQoderAdapter()
+    captured_argvs: list[list[str]] = []
+
+    def fake_super_run_round(self: QoderAdapter, **kwargs: Any) -> RoundResult:
+        argv = self.build_argv(
+            binary="qodercli",
+            cwd=kwargs["cwd"],
+            role=kwargs["role"],
+            model=kwargs["model"],
+            effort=kwargs["effort"],
+            resume_session_id=kwargs["resume_session_id"],
+        )
+        captured_argvs.append(argv)
+        if kwargs["prompt"] == "BOOM":
+            raise RelayError("boom", "forced error")
+        return RoundResult(
+            backend="qoder",
+            model=kwargs["model"],
+            effort=kwargs["effort"],
+            role=kwargs["role"],
+            native_session_id="11111111-1111-1111-1111-111111111111",
+            response_text="OK",
+            exit_code=0,
+            duration_ms=10,
+            credits=0.01,
+            num_turns=1,
+        )
+
+    monkeypatch.setattr(QoderAdapter, "run_round", fake_super_run_round)
+
+    adapter.run_round(
+        prompt="ok",
+        cwd=tmp_path,
+        role="worker",
+        model="DeepSeek-Flash",
+        effort="high",
+        resume_session_id=None,
+        round_dir=tmp_path,
+        timeout=60,
+        context_window=400000,
+    )
+    assert captured_argvs[-1][-2:] == ["--context-window", "400000"]
+
+    with pytest.raises(RelayError) as exc:
+        adapter.run_round(
+            prompt="BOOM",
+            cwd=tmp_path,
+            role="worker",
+            model="DeepSeek-Flash",
+            effort="high",
+            resume_session_id=None,
+            round_dir=tmp_path,
+            timeout=60,
+            context_window=1000000,
+        )
+    assert exc.value.code == "boom"
+    assert captured_argvs[-1][-2:] == ["--context-window", "1000000"]
+
+    # Thread-local must be restored to None after exception.
+    adapter.run_round(
+        prompt="ok",
+        cwd=tmp_path,
+        role="worker",
+        model="GLM-5.4",
+        effort="high",
+        resume_session_id=None,
+        round_dir=tmp_path,
+        timeout=60,
+        context_window=None,
+    )
+    assert "--context-window" not in captured_argvs[-1]
+
+    with pytest.raises(RelayError) as exc_bad:
+        adapter.run_round(
+            prompt="ok",
+            cwd=tmp_path,
+            role="worker",
+            model="DeepSeek-Flash",
+            effort="high",
+            resume_session_id=None,
+            round_dir=tmp_path,
+            timeout=60,
+            context_window=0,
+        )
+    assert exc_bad.value.code == "invalid_args"
+
+
+def test_run_task_passes_profile_context_window_and_supports_override_and_disable(tmp_path: Path):
+    class ContextAwareAdapter(ScriptedQoderAdapter):
+        def __init__(self, steps: list[dict[str, Any]]):
+            super().__init__(steps)
+            self.seen_context_windows: list[tuple[str, int | None]] = []
+
+        def run_round(self, *args: Any, context_window: int | None = None, **kwargs: Any) -> RoundResult:
+            self.seen_context_windows.append((str(kwargs.get("model") or ""), context_window))
+            return super().run_round(*args, **kwargs)
+
+    # 1. Default profile: DeepSeek-Flash=400000, Qwen4-Max=400000
+    repo1 = tmp_path / "repo1"
+    _init_repo(repo1)
+    ad1 = ContextAwareAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+        },
+        {"expect_model": "Qwen4-Max", "response": "Clean.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: ok"},
+    ])
+    rep1 = run_task(
+        cwd=repo1,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state1",
+        trial_log_path=tmp_path / "trial1.jsonl",
+        quiet=True,
+        adapter_factory=lambda: ad1,
+    )
+    assert rep1["status"] == "READY_FOR_COORDINATOR"
+    assert ad1.seen_context_windows == [("DeepSeek-Flash", 400000), ("Qwen4-Max", 400000)]
+
+    # 2. GLM-5.4 defaults to None (200K) while reviewer Qwen4-Max stays 400000
+    repo2 = tmp_path / "repo2"
+    _init_repo(repo2)
+    ad2 = ContextAwareAdapter([
+        {
+            "expect_model": "GLM-5.4",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+        },
+        {"expect_model": "Qwen4-Max", "response": "Clean.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: ok"},
+    ])
+    rep2 = run_task(
+        cwd=repo2,
+        brief="Optimize add()",
+        task_type="perf_and_greenfield",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state2",
+        trial_log_path=tmp_path / "trial2.jsonl",
+        quiet=True,
+        adapter_factory=lambda: ad2,
+    )
+    assert rep2["status"] == "READY_FOR_COORDINATOR"
+    assert ad2.seen_context_windows == [("GLM-5.4", None), ("Qwen4-Max", 400000)]
+
+    # 3. Override=1000000 and disable=0 via context_window_override
+    repo3 = tmp_path / "repo3"
+    _init_repo(repo3)
+    ad3 = ContextAwareAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+        },
+    ])
+    rep3 = run_task(
+        cwd=repo3,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        skip_review=True,
+        context_window_override=1000000,
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state3",
+        trial_log_path=tmp_path / "trial3.jsonl",
+        quiet=True,
+        adapter_factory=lambda: ad3,
+    )
+    assert rep3["status"] == "READY_FOR_COORDINATOR"
+    assert ad3.seen_context_windows == [("DeepSeek-Flash", 1000000)]
+
+    repo4 = tmp_path / "repo4"
+    _init_repo(repo4)
+    ad4 = ContextAwareAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+        },
+    ])
+    rep4 = run_task(
+        cwd=repo4,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        skip_review=True,
+        context_window_override=0,
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state4",
+        trial_log_path=tmp_path / "trial4.jsonl",
+        quiet=True,
+        adapter_factory=lambda: ad4,
+    )
+    assert rep4["status"] == "READY_FOR_COORDINATOR"
+    assert ad4.seen_context_windows == [("DeepSeek-Flash", None)]
