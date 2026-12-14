@@ -19,6 +19,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -158,6 +159,43 @@ def _run_round_accepts(adapter: BackendAdapter, parameter: str) -> bool:
     if parameter in params:
         return True
     return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+class _ContextWindowQoderAdapter(QoderAdapter):
+    """Forward-compatible QoderAdapter subclass injecting --context-window until upstream relaypass exposes it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._local = threading.local()
+
+    def build_argv(self, **kwargs: Any) -> list[str]:
+        argv = super().build_argv(**kwargs)
+        cw = getattr(self._local, "context_window", None)
+        if cw is not None and "--context-window" not in argv:
+            argv = [*argv, "--context-window", str(cw)]
+        return argv
+
+    def run_round(self, *args: Any, context_window: int | None = None, **kwargs: Any) -> RoundResult:
+        if context_window is not None and (
+            isinstance(context_window, bool) or not isinstance(context_window, int) or context_window < 1
+        ):
+            raise RelayError("invalid_args", f"context_window must be an integer >= 1 (got {context_window!r})")
+        prev = getattr(self._local, "context_window", None)
+        self._local.context_window = context_window
+        try:
+            return super().run_round(*args, **kwargs)
+        finally:
+            self._local.context_window = prev
+
+
+_REAL_QODER_ADAPTER = QoderAdapter
+
+
+def _build_default_adapter() -> BackendAdapter:
+    base = QoderAdapter()
+    if type(base) is _REAL_QODER_ADAPTER and not _run_round_accepts(base, "context_window"):
+        return _ContextWindowQoderAdapter()
+    return base
 
 
 try:  # Optional forward-compatible resolver; relaypass 1.7.1 has no such helper.
@@ -1197,6 +1235,7 @@ def run_task(
     max_output_tokens: int | None = None,
     max_model_request_retries: int | None = None,
     max_turns_override: int | None = None,
+    context_window_override: int | None = None,
     binary: str | None = None,
     quiet: bool = False,
     run_id: str | None = None,
@@ -1307,14 +1346,30 @@ def run_task(
             raise RelayError("job_exists", f"Run {rid!r} already exists")
 
     tlog = trial_log_path or default_trial_log_path(store.root)
-    adapter = adapter_factory() if adapter_factory else QoderAdapter()
+    adapter = adapter_factory() if adapter_factory else _build_default_adapter()
     max_turns_supported = _run_round_accepts(adapter, "max_turns")
+    context_window_supported = _run_round_accepts(adapter, "context_window")
+    if context_window_override is not None and (
+        isinstance(context_window_override, bool)
+        or not isinstance(context_window_override, int)
+        or context_window_override < 0
+    ):
+        raise RelayError(
+            "invalid_args",
+            f"context_window_override must be an integer >= 0 (0 disables profile default), got {context_window_override!r}",
+        )
 
     def _max_turns_for(model_name: str) -> int | None:
         if max_turns_override is not None:
             return int(max_turns_override)
         spec = profile.models.get(model_name)
         return spec.max_turns if spec is not None else None
+
+    def _context_window_for(model_name: str) -> int | None:
+        if context_window_override is not None:
+            return None if int(context_window_override) == 0 else int(context_window_override)
+        spec = profile.models.get(model_name)
+        return spec.context_window if spec is not None else None
     if reply_mode:
         assert _reply_job is not None
         allow_list = list(_reply_job.get("allow_globs") or [])
@@ -1700,6 +1755,10 @@ def run_task(
             effective_max_turns = _max_turns_for(str(kwargs.get("model") or ""))
             if effective_max_turns is not None:
                 kwargs["max_turns"] = effective_max_turns
+        if context_window_supported and "context_window" not in kwargs:
+            effective_cw = _context_window_for(str(kwargs.get("model") or ""))
+            if effective_cw is not None:
+                kwargs["context_window"] = effective_cw
 
         def _record_failure(
             exc: RelayError,
@@ -3277,6 +3336,7 @@ def reply_task(
     max_output_tokens: int | None = None,
     max_model_request_retries: int | None = None,
     max_turns_override: int | None = None,
+    context_window_override: int | None = None,
     binary: str | None = None,
     quiet: bool = False,
     on_event: Callable[[dict[str, Any]], None] | None = None,
@@ -3352,6 +3412,7 @@ def reply_task(
         max_output_tokens=max_output_tokens,
         max_model_request_retries=max_model_request_retries,
         max_turns_override=max_turns_override,
+        context_window_override=context_window_override,
         binary=binary,
         quiet=quiet,
         run_id=run_id,

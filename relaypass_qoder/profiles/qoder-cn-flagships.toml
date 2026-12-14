@@ -1,4 +1,4 @@
-# relaypass-Qoder Frozen Profile (Three-Model Pool · Six Routes · v0.7.0)
+# relaypass-Qoder Frozen Profile (Three-Model Pool · Six Routes · v0.7.1)
 # Kept completely external to the neutral `relaypass` core repository.
 
 [policy]
@@ -20,19 +20,20 @@ worktree_mode = "never"
 protect_default_branch = false
 
 # Empirically verified on local qodercli 1.1.110:
-# - DeepSeek-Flash (0.1x) defaults to `high` and allows explicit `max` via --hard (`medium`/`xhigh` degrade to null).
-# - GLM-5.4 (0.8x) is locked strictly to explicit `high` to prevent Loop Transformer marathon-thinking timeouts on `max`.
-# - Qwen4-Max (0.4x) accepts explicit `high` and `xhigh` (`max` silently degrades to null and is rejected).
+# - DeepSeek-Flash (0.1x) defaults to `high` and allows explicit `max` via --hard (`medium`/`xhigh` degrade to null); supports --context-window 400000 and 1000000 at 0.1x with no multiplier penalty.
+# - GLM-5.4 (0.8x) is locked strictly to explicit `high` to prevent Loop Transformer marathon-thinking timeouts on `max` (kept on default 200K context unless explicitly overridden).
+# - Qwen4-Max (0.4x) accepts explicit `high` and `xhigh` (`max` silently degrades to null and is rejected); supports --context-window 400000.
 [models."DeepSeek-Flash"]
 role = "daily_primary"
 default_effort = "high"
 hard_effort = "max"
 supported_efforts = ["high", "max"]
 recommended_context = "200K-1M"
+context_window = 400000
 timeout = 900
 hard_timeout = 1200
 max_turns = 95
-notes = "Daily primary executor (0.1x) for scoped backend/bugfix/scripts/frontend tasks; defaults to explicit high (900s), supports max via --hard (auto-widened to 1200s); never downgrade to medium/low."
+notes = "Daily primary executor (0.1x) for scoped backend/bugfix/scripts/frontend tasks; defaults to explicit high (900s) and 400K context window to avoid mid-run auto-compact, supports max via --hard (auto-widened to 1200s); never downgrade to medium/low."
 
 [models."GLM-5.4"]
 role = "heavy_refactor_and_core"
@@ -50,9 +51,10 @@ default_effort = "high"
 hard_effort = "xhigh"
 supported_efforts = ["high", "xhigh"]
 recommended_context = "200K-400K"
+context_window = 400000
 timeout = 480
 max_turns = 45
-notes = "Primary read-only reviewer and spec/codebase explorer (0.4x); top tier on local qodercli is xhigh (max degrades to null)."
+notes = "Primary read-only reviewer and spec/codebase explorer (0.4x); top tier on local qodercli is xhigh (max degrades to null), 400K context window prevents large-diff compaction."
 
 [routes.security_and_review]
 permission_mode = "read_only"

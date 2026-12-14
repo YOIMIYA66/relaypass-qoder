@@ -273,6 +273,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--max-output-tokens", type=_positive_int, default=None, help="Optional qodercli --max-output-tokens (>= 1)")
     p_run.add_argument("--max-model-request-retries", type=_non_negative_int, default=None, help="Optional qodercli --max-model-request-retries (>= 0)")
     p_run.add_argument("--max-turns", type=_positive_int, default=None, help="Override the per-model turn budget brake (>= 1)")
+    p_run.add_argument(
+        "--context-window",
+        type=_non_negative_int,
+        default=None,
+        help="Override qodercli --context-window token budget (e.g. 400000 or 1000000; 0 disables profile default)",
+    )
     p_run.add_argument("--binary", default=None, help="Explicit qodercli binary path")
     p_run.add_argument("--run-id", default=None, help="Optional custom run ID")
     p_run.add_argument(
@@ -324,6 +330,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_reply.add_argument("--max-output-tokens", type=_positive_int, default=None, help="Optional qodercli --max-output-tokens (>= 1)")
     p_reply.add_argument("--max-model-request-retries", type=_non_negative_int, default=None, help="Optional qodercli --max-model-request-retries (>= 0)")
     p_reply.add_argument("--max-turns", type=_positive_int, default=None, help="Override the per-model turn budget brake (>= 1)")
+    p_reply.add_argument(
+        "--context-window",
+        type=_non_negative_int,
+        default=None,
+        help="Override qodercli --context-window token budget (e.g. 400000 or 1000000; 0 disables profile default)",
+    )
     p_reply.add_argument("--binary", default=None, help="Explicit qodercli binary path")
     p_reply.add_argument(
         "--stream-events",
@@ -392,6 +404,7 @@ def main(argv: list[str] | None = None) -> int:
                         "timeout": spec.timeout,
                         "hard_timeout": spec.hard_timeout,
                         "max_turns": spec.max_turns,
+                        "context_window": spec.context_window,
                     }
                     for m, spec in profile.models.items()
                 },
@@ -417,6 +430,9 @@ def main(argv: list[str] | None = None) -> int:
                     "auto_prune": profile.policy.auto_prune,
                     "prune_keep_last": profile.policy.prune_keep_last,
                     "prune_max_age_days": profile.policy.prune_max_age_days,
+                    "auto_prune_qoder_orphans": profile.policy.auto_prune_qoder_orphans,
+                    "worktree_mode": profile.policy.worktree_mode,
+                    "protect_default_branch": profile.policy.protect_default_branch,
                 },
                 "models": {
                     m: {
@@ -426,6 +442,7 @@ def main(argv: list[str] | None = None) -> int:
                         "timeout": s.timeout,
                         "hard_timeout": s.hard_timeout,
                         "max_turns": s.max_turns,
+                        "context_window": s.context_window,
                     }
                     for m, s in profile.models.items()
                 },
@@ -537,6 +554,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_output_tokens=args.max_output_tokens,
                 max_model_request_retries=args.max_model_request_retries,
                 max_turns_override=args.max_turns,
+                context_window_override=args.context_window,
                 binary=args.binary,
                 quiet=bool(args.quiet or args.stream_events),
                 run_id=args.run_id,
@@ -561,6 +579,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_output_tokens=args.max_output_tokens,
                 max_model_request_retries=args.max_model_request_retries,
                 max_turns_override=args.max_turns,
+                context_window_override=args.context_window,
                 binary=args.binary,
                 quiet=bool(args.quiet or args.stream_events),
                 on_event=make_stderr_event_callback() if args.stream_events else None,

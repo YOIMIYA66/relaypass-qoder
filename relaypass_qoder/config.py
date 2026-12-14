@@ -28,6 +28,7 @@ class ModelSpec:
     timeout: int
     hard_timeout: int | None = None
     max_turns: int | None = None
+    context_window: int | None = None
     recommended_context: str = "200K"
     notes: str = ""
 
@@ -222,6 +223,12 @@ def load_profile(profile_path: Path | None = None) -> QoderProfile:
             if raw_max_turns is not None
             else None
         )
+        raw_context_window = mdata.get("context_window")
+        context_window = (
+            _require_int(raw_context_window, f"models.{mname}.context_window", path, minimum=1000)
+            if raw_context_window is not None
+            else None
+        )
         models[mname] = ModelSpec(
             name=mname,
             role=_require_str(mdata.get("role", "general"), f"models.{mname}.role", path),
@@ -231,6 +238,7 @@ def load_profile(profile_path: Path | None = None) -> QoderProfile:
             timeout=_require_int(mdata.get("timeout", 360), f"models.{mname}.timeout", path, minimum=10),
             hard_timeout=hard_timeout,
             max_turns=max_turns,
+            context_window=context_window,
             recommended_context=str(mdata.get("recommended_context", "200K")),
             notes=str(mdata.get("notes", "")),
         )

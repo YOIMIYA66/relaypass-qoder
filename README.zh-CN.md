@@ -87,9 +87,9 @@
 
 | 模型 | 定位 | 默认档位 | `--hard` 档位 | 允许档位 | 超时 / `max_turns` | 实战说明 |
 | :--- | :--- | :---: | :---: | :--- | :---: | :--- |
-| **`DeepSeek-Flash`** | 日常绝对主力执行 | `high` | `max` | `["high", "max"]` | `900s`（`--hard` `1200s`） / `95` | 性价比极高；90% 常规任务与单模块绿地功能默认稳用 `high`，复杂状态机/难缠 Bug 再加 `--hard` |
-| **`GLM-5.4`** | 重度重构、性能、科研与安全审计 | `high` | `high` *(锁死)* | `["high"]` | `1200s` / `95` | 严格锁死 `high` 防长考超时；`max_turns=95` 保护深水大重构不被腰斩 |
-| **`Qwen4-Max`** | 主力纯只读复核与大仓调研 | `high` | `xhigh` | `["high", "xhigh"]` | `480s` / `45` | 审代码稳准省，`--reviewer-hard` 可按需升至 `xhigh` |
+| **`DeepSeek-Flash`** | 日常绝对主力执行 | `high` | `max` | `["high", "max"]` | `900s`（`--hard` `1200s`） / `95` | 性价比极高；默认 `high` + `400K` 上下文窗口防止中途 `auto-compact`，复杂状态机/难缠 Bug 再加 `--hard` |
+| **`GLM-5.4`** | 重度重构、性能、科研与安全审计 | `high` | `high` *(锁死)* | `["high"]` | `1200s` / `95` | 严格锁死 `high`（保持默认 `200K` 窗口）防长考超时；`max_turns=95` 保护深水大重构不被腰斩 |
+| **`Qwen4-Max`** | 主力纯只读复核与大仓调研 | `high` | `xhigh` | `["high", "xhigh"]` | `480s` / `45` | 审代码稳准省，配合 `400K` 上下文窗口防大 diff 压缩，`--reviewer-hard` 可按需升至 `xhigh` |
 
 > [!NOTE]
 > 任何白名单外的模型、黑盒档位（`Auto` / `Ultimate` / `Fast` / `Efficient` 等）或原生 transcript 中核验发现静默降档为 `null` 的情况，都会直接 Fail-Loud 中止（`model_not_allowed` / `unsupported_effort` / `effort_downgraded`）。
@@ -140,8 +140,8 @@
    - 原生 `QoderAdapter` 部分超时遥测（`assistant_turns` / `tool_calls` / `last_tool` / `stdout_bytes`）与 `max_turns` 流式刹车
    - `relaypass stats` 的 `start` / `reply` 返工遥测
 8. **实机百单日志驱动的可靠性、全量清理与纯 CLI `ops` 效率工具**：
-   - 基于真实流分布校准 `max_turns`（`DeepSeek-Flash=95`、`GLM-5.4=95`、`Qwen4-Max=45`），复核 diff 上限升至 `32,000` 字符并附显式截断标记
-   - 强化 `executor.md`（worktree `PYTHONPATH=src` 测试卫生、单轮并行只读批处理、禁 Bash 读搜与 `sleep` 轮询）+ brief 外部路径非阻塞 preflight 告警
+   - 基于真实流分布校准 `max_turns`（`DeepSeek-Flash=95`、`GLM-5.4=95`、`Qwen4-Max=45`）、按模型透传 `--context-window`（`DeepSeek-Flash` / `Qwen4-Max` 默认 `400000` 防重任务 `200K` 触顶触发 `auto-compact`，可用 `--context-window N` 覆盖或 `0` 关闭），复核 diff 上限升至 `32,000` 字符并附显式截断标记
+   - 强化 `executor.md` 与 `reviewer.md`（硬禁对 `site-packages`/兄弟仓库等 `cwd` 外路径调用 `Read`/`Glob`/`Grep` 消除 `dont_ask` 拒绝链、worktree `PYTHONPATH=src` 测试卫生、单轮并行只读批处理、禁 Bash 读搜与 `sleep` 轮询）+ brief 外部路径非阻塞 preflight 告警
    - 支持 `--worktree-mode {never,auto,always}` 与 `--protect-default-branch`（默认分支或同目录并发写入时自动隔离，已在独立任务分支/worktree 时零套娃）
    - 扩展 `prune --include-qoder-transcripts` 同步清理 `projects/`（含超龄空壳目录）、孤儿 `logs/sessions/`、超龄 `logs/runs/`、`file-history/` 与 `tmp/`，并在 `auto_prune_qoder_orphans = true` 时随任务自动收口
    - 内置沙箱化纯 CLI 效率工具 `relaypass-qoder ops {read, outline, verify}`（严格工作区路径沙箱 + `--deny` 拦截、Python AST/多语大纲、自动注 `PYTHONPATH=src` 与头尾输出截断，零 MCP 进程开销）
