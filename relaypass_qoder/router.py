@@ -2629,8 +2629,16 @@ def run_task(
                 )
             return True, None
 
-        def _sync_post_verify_gate(peer_before_verify: list[str]) -> Any:
+        def _run_verify_and_gate(
+            *,
+            review_status: str,
+            reviewer_meta_arg: dict[str, Any] | None = None,
+            review_summary_arg: str = "",
+            inferred_verdict_arg: bool = False,
+        ) -> tuple[Any, dict[str, Any] | None]:
             nonlocal exec_gate_touched
+            peer_before_verify = store.peer_worker_allow_globs(rid, cwd=exec_cwd)
+            vr = _run_and_save_verify()
             after_verify = capture_snapshot(exec_cwd, audit_logs=audit_list, deny_globs=deny_list)
             peer_after_verify = store.peer_worker_allow_globs(rid, cwd=exec_cwd)
             vgate = evaluate_gate(
@@ -2657,33 +2665,38 @@ def run_task(
                 touched_count=len(vgate.touched_files),
                 violations_count=len(vgate.violations),
             )
-            return vgate
+            if not vgate.passed:
+                gate_findings = list(vgate.violations)
+                if not vr.passed:
+                    gate_findings.append(_format_verify_finding(format_verify_failure(vr)))
+                return vr, _finalize(
+                    status="GATE_FAILED",
+                    review_status=review_status,
+                    first_pass_ok=False,
+                    executor_meta=executor_meta,
+                    reviewer_meta=reviewer_meta_arg,
+                    touched_files=exec_gate_touched,
+                    findings=gate_findings,
+                    executor_summary=exec_parsed_summary,
+                    review_summary=review_summary_arg,
+                    inferred_verdict=inferred_verdict_arg,
+                    error_info=_gate_error_info(
+                        list(vgate.violations),
+                        list(vgate.touched_files),
+                        allow_globs=allow_list,
+                        deny_globs=deny_list,
+                        role=slot_role,
+                    ),
+                )
+            return vr, None
 
         # Pre-review local verification loop (edit routes only)
         while route.permission_mode == "edit" and verify_list:
             _progress(quiet, f"Local verify running {len(verify_list)} command(s)...")
-            peer_before_verify = store.peer_worker_allow_globs(rid, cwd=exec_cwd)
-            vr = _run_and_save_verify()
-            vgate = _sync_post_verify_gate(peer_before_verify)
+            vr, gate_early = _run_verify_and_gate(review_status="NONE")
+            if gate_early is not None:
+                return gate_early
             if vr.passed:
-                if not vgate.passed:
-                    return _finalize(
-                        status="GATE_FAILED",
-                        review_status="NONE",
-                        first_pass_ok=False,
-                        executor_meta=executor_meta,
-                        reviewer_meta=None,
-                        touched_files=exec_gate_touched,
-                        findings=list(vgate.violations),
-                        executor_summary=exec_parsed_summary,
-                        error_info=_gate_error_info(
-                            list(vgate.violations),
-                            list(vgate.touched_files),
-                            allow_globs=allow_list,
-                            deny_globs=deny_list,
-                            role=slot_role,
-                        ),
-                    )
                 _progress(quiet, "Local verify -> PASS")
                 break
             _progress(quiet, "Local verify -> FAIL")
@@ -3324,14 +3337,14 @@ def run_task(
                     inferred_verdict=inferred_v,
                 )
 
-            # Advisory-only (P3/LOW/INFO) CHANGES_REQUESTED with explicit trailer:
+            # Advisory-only (P3/LOW) CHANGES_REQUESTED with explicit trailer:
             # preserve the reviewer's verdict & advisories for Coordinator triage without wasting a fix round.
             if (
                 rev_parsed["findings"]
                 and not rev_parsed["blocking_findings"]
                 and not inferred_v
             ):
-                advisory_note = "Advisory-only (P3) findings; skipped auto-fix round for Coordinator triage."
+                advisory_note = "Advisory-only (P3/LOW) findings; skipped auto-fix round for Coordinator triage."
                 summary_text = (
                     f"{rev_parsed['summary']} {advisory_note}".strip()
                     if rev_parsed["summary"]
@@ -3395,9 +3408,14 @@ def run_task(
 
             # Re-verify locally after fix before re-reviewing (edit routes only)
             if route.permission_mode == "edit" and verify_list:
-                peer_before_verify = store.peer_worker_allow_globs(rid, cwd=exec_cwd)
-                vr = _run_and_save_verify()
-                vgate = _sync_post_verify_gate(peer_before_verify)
+                vr, gate_early = _run_verify_and_gate(
+                    review_status="CHANGES_REQUESTED",
+                    reviewer_meta_arg=reviewer_meta,
+                    review_summary_arg=rev_parsed["summary"],
+                    inferred_verdict_arg=inferred_v,
+                )
+                if gate_early is not None:
+                    return gate_early
                 if not vr.passed:
                     return _finalize(
                         status="VERIFY_FAILED",
@@ -3410,26 +3428,6 @@ def run_task(
                         executor_summary=exec_parsed_summary,
                         review_summary=rev_parsed["summary"],
                         inferred_verdict=inferred_v,
-                    )
-                if not vgate.passed:
-                    return _finalize(
-                        status="GATE_FAILED",
-                        review_status="CHANGES_REQUESTED",
-                        first_pass_ok=False,
-                        executor_meta=executor_meta,
-                        reviewer_meta=reviewer_meta,
-                        touched_files=exec_gate_touched,
-                        findings=list(vgate.violations),
-                        executor_summary=exec_parsed_summary,
-                        review_summary=rev_parsed["summary"],
-                        inferred_verdict=inferred_v,
-                        error_info=_gate_error_info(
-                            list(vgate.violations),
-                            list(vgate.touched_files),
-                            allow_globs=allow_list,
-                            deny_globs=deny_list,
-                            role=slot_role,
-                        ),
                     )
 
             fix_diff_excerpt = _format_diff_excerpt(

@@ -46,7 +46,7 @@ relaypass-qoder run --cwd /path/to/repo --allow "src/app.py" --allow "tests/test
   <tr>
     <td width="50%" valign="top">
       <strong>v0.7.x Rework &amp; Non-Delivery Efficiency Pack</strong><br />
-      Filters <code>P3</code> advisories out of fix rounds (and skips auto-fix on <code>P3</code>-only reviews), warms Stage 2 re-review via <code>--resume</code> with an incremental fix diff, caps trailer clarification to <code>1</code> turn / <code>90s</code>, syncs post-verify workspace changes, and resumes <code>NEED_INPUT</code> jobs via <code>reply &lt;run_id&gt;</code>.
+      Filters <code>P3</code>/<code>LOW</code> advisories out of fix rounds (and skips auto-fix on <code>P3</code>/<code>LOW</code>-only reviews), warms Stage 2 re-review via <code>--resume</code> with an incremental fix diff, caps each trailer-clarification attempt to <code>1</code> turn / <code>90s</code> (with 1 transient-network retry), syncs post-verify workspace changes, and resumes <code>NEED_INPUT</code> jobs via <code>reply &lt;run_id&gt;</code>.
     </td>
     <td width="50%" valign="top">
       <strong>Native <code>relaypass &gt;= 1.7.1</code> Interop &amp; 6 Slots</strong><br />
@@ -134,10 +134,10 @@ Does the task modify repository files?
 
 ## `v0.7.x` Rework & Non-Delivery Efficiency Pack
 
-1. **Blocking-Only Fix Feedback & `P3`-Only Triage** — Retains all findings internally (prioritizing `P0`–`P2` ahead of `P3` when capping `RelayReport.findings`), filters `Fix Round` prompts strictly to `P0`/`P1`/`P2`/`BLOCKER`/`HIGH`/`MEDIUM` defects, and skips auto-fix entirely on explicit `P3`-only `CHANGES_REQUESTED` reviews so the Coordinator can triage advisories directly.
+1. **Blocking-Only Fix Feedback & `P3`/`LOW`-Only Triage** — Retains all findings internally (prioritizing `P0`–`P2` ahead of `P3`/`LOW` when capping `RelayReport.findings`), filters `Fix Round` prompts strictly to `P0`/`P1`/`P2`/`BLOCKER`/`HIGH`/`MEDIUM` defects, and skips auto-fix entirely on explicit `P3`/`LOW`-only `CHANGES_REQUESTED` reviews so the Coordinator can triage advisories directly.
 2. **Warm Stage 2 Re-Review (`--resume`) + Incremental Fix Diff** — Resumes the Stage 2 reviewer's read-only native session with only the pure-stdlib incremental fix diff (`difflib.unified_diff`) and an explicit **anti-goalpost-shifting** rule (re-review may only reject unresolved prior blocking items or new `P0`/`P1` regressions). Automatically degrades once to a cold review on session errors without consuming reviewer fallback.
-3. **Pre-Injected `--verify-cmd`, Post-Verify Gate Sync & Fail-Fast Preflight** — Injects `--verify-cmd` into Stage 1 prompts, re-snapshots and re-evaluates the mechanical/content gate after every local verify run (pre-review, `--skip-review`, and post-fix) so verify-generated or modified files stay synced in `touched_files`, `changes.patch`, and review diffs, and reports `error.gate_details.{in_scope_files, out_of_scope_files}` on `GATE_FAILED`.
-4. **Findings-Scoped Review Parsing & Bounded One-Turn Trailer Clarification (`review_clarify`)** — Scopes finding extraction to explicit `## Findings` sections when present (eliminating false-positive contradictory `PASS` overrides from upper verification checklists), and enforces `clarification_max_turns = 1` / `clarification_timeout = 90s` on the same session when a reviewer omits a valid `REVIEW_VERDICT:` trailer while preserving all prior blocking `P0`–`P2` defects.
+3. **Pre-Injected `--verify-cmd`, Post-Verify Gate Sync & Fail-Fast Preflight** — Injects `--verify-cmd` into Stage 1 prompts, re-snapshots and re-evaluates the mechanical/content gate after every local verify run (pre-review, `--skip-review`, and post-fix) with gate failures always taking precedence over verify failures while preserving verify failure details, and reports `error.gate_details.{in_scope_files, out_of_scope_files}` on `GATE_FAILED`.
+4. **Findings-Scoped Review Parsing & Per-Attempt Trailer Clarification Cap (`review_clarify`)** — Scopes finding extraction to explicit `## Findings` sections when present (eliminating false-positive contradictory `PASS` overrides from upper verification checklists), and enforces `clarification_max_turns = 1` / `clarification_timeout = 90s` per attempt on the same session when a reviewer omits a valid `REVIEW_VERDICT:` trailer (allowing one transient-network recovery retry under the same per-attempt budget) while preserving all prior blocking `P0`–`P2` defects.
 5. **Warm Session Resume (`relaypass-qoder reply <run_id>`)** — Continues `NEED_INPUT` / paused jobs in their recorded native session with cumulative credit deduplication and strictly incrementing `round_index` artifacts.
 6. **`relaypass >= 1.7.1` Content Gates & 6 Slots** — Exposes `--block-secrets`, `--max-files-changed`, and `--max-diff-lines` (persisted across `reply`), raises default `max_concurrent` to `6`, and auto-widens `DeepSeek-Flash --hard` timeout to `1200s`.
 7. **Native `relaypass >= 1.7.1` Upstream Reuse** — Removes duplicated local implementations and inherits upstream behavior directly:
@@ -176,7 +176,7 @@ Does the task modify repository files?
 }
 ```
 
-### Observed `v0.7.4` Trial Runs (`trial_metrics.jsonl`, local `qodercli 1.1.110`)
+### Observed `v0.7.4` Trial Samples (`trial_metrics.jsonl`, `n=4`, local `qodercli 1.1.110`)
 
 | Sample Run (`backend_and_debug`) | Executor (`DeepSeek-Flash`, `high`) | Reviewer (`Qwen4-Max`, `high`) | Total Credits | Fix Rounds | Result |
 | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -184,6 +184,8 @@ Does the task modify repository files?
 | HTTP transport + policy + 28 tests | `3.69 cr` · `440s` | `4.32 cr` · `92s` | `8.01 cr` | `0` | `READY_FOR_COORDINATOR` (`PASS`) |
 | Async reconcile manager + 28 tests | `3.36 cr` · `429s` | `6.03 cr` · `121s` | `9.39 cr` | `0` | `READY_FOR_COORDINATOR` (`PASS`) |
 | Recovery scripts + 3 PS regression tests | `3.90 cr` · `227s` | `9.95 cr` · `117s` | `13.84 cr` | `0` | `READY_FOR_COORDINATOR` (`PASS`) |
+
+*Small observational sample (`v0.7.4`, `n=4`, `backend_and_debug`, `0` fallbacks / `0` fix rounds, range `6.54–13.84 cr`); illustrative only and not a general guarantee of pass rate or spend across all task types.*
 
 ---
 
@@ -317,7 +319,7 @@ relaypass doctor --state-dir ~/.config/relaypass-qoder/state --backend qoder --f
 - **Why only three models?** The pool is intentionally frozen to models empirically verified on local `qodercli` (`DeepSeek-Flash`, `GLM-5.4`, `Qwen4-Max`) with known reasoning-effort support, predictable timeouts, and cross-family review separation.
 - **How do I customize timeouts, limits, or routes?** Copy `relaypass_qoder/profiles/qoder-cn-flagships.toml` to `~/.config/relaypass-qoder/qoder-cn-flagships.toml` (or set `RELAYPASS_QODER_PROFILE`). The profile loader validates types, efforts, and allowlisted models fail-loud.
 - **Do I need to install `relaypass` separately?** No — `pip install` automatically installs `relaypass >= 1.7.1`, and `relaypass-qoder` writes standard `job.json` / `events.jsonl` files compatible with `relaypass` CLI commands.
-- **Which steps spend Qoder credits?** `probe`, `routes`, `stats`, `prune`, and `ops` spend `0` credits. `run` and `reply` spend credits on Stage 1 execution, Stage 2 independent review, optional fix round (max `1`), and bounded `1`-turn trailer clarification if the reviewer omits a verdict trailer.
+- **Which steps spend Qoder credits?** `probe`, `routes`, `stats`, `prune`, and `ops` spend `0` credits. `run` and `reply` spend credits on Stage 1 execution, Stage 2 independent review, optional fix round (max `1`), and trailer clarification (`1` turn / `90s` per attempt, with 1 transient-network retry) if the reviewer omits a verdict trailer.
 - **What does auto-prune delete vs protect?** It prunes completed jobs beyond `keep_last = 20` or `max_age_days = 7` (plus orphan `~/.qoder` transcripts/logs when `auto_prune_qoder_orphans = true`). It protects active slots, live worktrees, and `need_input`/`blocked` jobs by default.
 - **In-place edits vs git worktrees?** Use `--worktree-mode auto --protect-default-branch` to automatically isolate edits when on `main`/`master` or when peer workers share the same repo, without double-nesting pre-created task worktrees.
 - **What happens if a model is unavailable or times out?** Recoverable errors trigger automatic fallback (preserving partial edits on Stage 1); if double fallback would cause self-review, the circuit breaker stops immediately with exit code `7` (`ESCALATED_FALLBACK_CONFLICT`).
@@ -346,7 +348,7 @@ relaypass-qoder/
 ├── scripts/release_notes.py               # CHANGELOG.md release-note extractor & SemVer guard
 ├── skills/relaypass-qoder/SKILL.md        # Ready-to-register Agent Skill
 ├── CHANGELOG.md                           # Keep a Changelog release history
-└── tests/                                 # Deterministic scripted-adapter unit & CLI test suite (131 tests)
+└── tests/                                 # Deterministic scripted-adapter unit & CLI test suite (136 tests)
 ```
 
 ```bash

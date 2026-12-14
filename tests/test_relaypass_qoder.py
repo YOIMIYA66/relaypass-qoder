@@ -4002,7 +4002,7 @@ def test_p3_only_changes_requested_skips_fix_round_for_coordinator_triage(tmp_pa
     assert report["first_pass_ok"] is False
     assert report["inferred_verdict"] is False
     assert len(report["findings"]) == 2
-    assert "Advisory-only (P3) findings" in report["review_summary"]
+    assert "Advisory-only (P3/LOW) findings" in report["review_summary"]
 
 
 def test_multiple_replies_keep_cumulative_credits_and_round_indices_consistent(tmp_path: Path):
@@ -4083,3 +4083,286 @@ def test_multiple_replies_keep_cumulative_credits_and_round_indices_consistent(t
     assert [rd["round_index"] for rd in job["rounds"]] == [1, 2, 3, 4]
     assert [rd["kind"] for rd in job["rounds"]] == ["start", "reply", "reply", "review"]
     assert job["credits_summary"]["total_credits"] == pytest.approx(7.5)
+
+
+def test_initial_verify_and_gate_dual_failure_with_session_returns_gate_failed_without_fix(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    events: list[dict[str, Any]] = []
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-dual-sess",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+        },
+    ])
+    verify_cmd = (
+        "python -c \"import sys; from pathlib import Path; "
+        "Path('outside.txt').write_text('rogue\\n', encoding='utf-8'); "
+        "print('VERIFY_BOOM'); sys.exit(1)\""
+    )
+    report = run_task(
+        cwd=repo,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/*"],
+        verify_cmds=[verify_cmd],
+        state_dir=tmp_path / "state",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        on_event=events.append,
+        adapter_factory=lambda: adapter,
+    )
+    assert len(adapter.calls) == 1
+    assert report["fix_rounds"] == 0
+    assert report["status"] == "GATE_FAILED"
+    assert report["review_status"] == "NONE"
+    assert report["error"]["code"] == "gate_failed"
+    assert report["error"]["gate_details"]["out_of_scope_files"] == ["outside.txt"]
+    assert report["touched_files"] == ["outside.txt", "src/app.py"]
+    assert report["patch_path"] and Path(report["patch_path"]).is_file()
+    assert report["verify"][0]["passed"] is False
+    assert any("VERIFY_BOOM" in f for f in report["findings"])
+    verify_gates = [e for e in events if e["event"] == "gate_checked" and e.get("stage") == "verify"]
+    assert len(verify_gates) == 1 and verify_gates[0]["passed"] is False
+    assert events[-1]["event"] == "completed" and events[-1]["status"] == "GATE_FAILED"
+
+
+def test_initial_verify_and_gate_dual_failure_without_session_returns_gate_failed(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    events: list[dict[str, Any]] = []
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": None,
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+        },
+    ])
+    verify_cmd = (
+        "python -c \"import sys; from pathlib import Path; "
+        "Path('src/extra.py').write_text('X = 1\\n', encoding='utf-8'); "
+        "print('VERIFY_NOSESS_FAIL'); sys.exit(1)\""
+    )
+    report = run_task(
+        cwd=repo,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/*"],
+        max_files_changed=1,
+        verify_cmds=[verify_cmd],
+        state_dir=tmp_path / "state",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        on_event=events.append,
+        adapter_factory=lambda: adapter,
+    )
+    assert len(adapter.calls) == 1
+    assert report["fix_rounds"] == 0
+    assert report["status"] == "GATE_FAILED"
+    assert report["error"]["code"] == "gate_failed"
+    assert report["touched_files"] == ["src/app.py", "src/extra.py"]
+    assert report["patch_path"] and "src/extra.py" in Path(report["patch_path"]).read_text(encoding="utf-8")
+    assert report["verify"][0]["passed"] is False
+    assert any("VERIFY_NOSESS_FAIL" in f for f in report["findings"])
+    verify_gates = [e for e in events if e["event"] == "gate_checked" and e.get("stage") == "verify"]
+    assert len(verify_gates) == 1 and verify_gates[0]["passed"] is False
+    assert events[-1]["event"] == "completed" and events[-1]["status"] == "GATE_FAILED"
+
+
+def test_post_fix_verify_and_gate_dual_failure_returns_gate_failed_preserving_reviewer(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    events: list[dict[str, Any]] = []
+    # First verify passes; after fix writes "a + b", verify creates an out-of-scope file and exits 1.
+    verify_cmd = (
+        "python -c \"import sys; from pathlib import Path; "
+        "txt = Path('src/app.py').read_text(encoding='utf-8'); "
+        "('a + b' in txt) and (Path('outside.txt').write_text('bad\\n', encoding='utf-8'), print('POST_FIX_BOOM'), sys.exit(1))\""
+    )
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-pf-dual",
+            "writes": {"src/app.py": "def add(a, b):\n    return a * b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-pf-dual",
+            "response": (
+                "## Findings\n- **P1 — Multiplies instead of adds**: src/app.py:2\n\n"
+                "REVIEW_VERDICT: CHANGES_REQUESTED\nREVIEW_SUMMARY: fix operator"
+            ),
+            "credits": 2.0,
+        },
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Fixed.\nRELAY_STATUS: DONE",
+        },
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/*"],
+        verify_cmds=[verify_cmd],
+        state_dir=tmp_path / "state",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        on_event=events.append,
+        adapter_factory=lambda: adapter,
+    )
+    assert len(adapter.calls) == 3
+    assert report["fix_rounds"] == 1
+    assert report["status"] == "GATE_FAILED"
+    assert report["review_status"] == "CHANGES_REQUESTED"
+    assert report["reviewer"]["model"] == "Qwen4-Max"
+    assert report["review_summary"] == "fix operator"
+    assert report["error"]["code"] == "gate_failed"
+    assert report["error"]["gate_details"]["out_of_scope_files"] == ["outside.txt"]
+    assert report["touched_files"] == ["outside.txt", "src/app.py"]
+    assert report["patch_path"] and Path(report["patch_path"]).is_file()
+    assert report["verify"][0]["passed"] is False
+    assert any("POST_FIX_BOOM" in f for f in report["findings"])
+    verify_gates = [e for e in events if e["event"] == "gate_checked" and e.get("stage") == "verify"]
+    assert [e["passed"] for e in verify_gates] == [True, False]
+    assert events[-1]["event"] == "completed" and events[-1]["status"] == "GATE_FAILED"
+
+
+def test_advisory_only_low_skips_fix_while_unparsed_info_keeps_conservative_fix(tmp_path: Path):
+    # Case 1: LOW-only CHANGES_REQUESTED skips auto-fix and preserves verdict for Coordinator triage.
+    repo_low = tmp_path / "repo_low"
+    _init_repo(repo_low)
+    adapter_low = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-low",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-low",
+            "response": (
+                "## Findings\n"
+                "- **LOW — Minor naming nit**: src/app.py:1\n\n"
+                "REVIEW_VERDICT: CHANGES_REQUESTED\nREVIEW_SUMMARY: low-priority nit only"
+            ),
+        },
+    ])
+    rep_low = run_task(
+        cwd=repo_low,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state_low",
+        trial_log_path=tmp_path / "trial_low.jsonl",
+        quiet=True,
+        adapter_factory=lambda: adapter_low,
+    )
+    assert len(adapter_low.calls) == 2
+    assert rep_low["fix_rounds"] == 0
+    assert rep_low["status"] == "READY_FOR_COORDINATOR"
+    assert rep_low["review_status"] == "CHANGES_REQUESTED"
+    assert rep_low["findings"] == ["- **LOW — Minor naming nit**: src/app.py:1"]
+
+    # Case 2: INFO is not parsed as a structured finding by relaypass==1.7.1, so conservative fix still runs.
+    repo_info = tmp_path / "repo_info"
+    _init_repo(repo_info)
+    adapter_info = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-info",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-info",
+            "response": (
+                "## Findings\n"
+                "- **INFO — Optional note**: src/app.py:1\n\n"
+                "REVIEW_VERDICT: CHANGES_REQUESTED\nREVIEW_SUMMARY: check note"
+            ),
+        },
+        {
+            "expect_model": "DeepSeek-Flash",
+            "writes": {"src/app.py": "def add(a, b):\n    # noted\n    return a + b\n"},
+            "response": "Fixed.\nRELAY_STATUS: DONE",
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "response": "## Findings\n- None\n\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: clean",
+        },
+    ])
+    rep_info = run_task(
+        cwd=repo_info,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state_info",
+        trial_log_path=tmp_path / "trial_info.jsonl",
+        quiet=True,
+        adapter_factory=lambda: adapter_info,
+    )
+    assert len(adapter_info.calls) == 4
+    assert rep_info["fix_rounds"] == 1
+    assert rep_info["status"] == "READY_FOR_COORDINATOR"
+    assert rep_info["review_status"] == "PASS"
+
+
+def test_clarification_transient_network_retry_enforces_per_attempt_budget(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-cr",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-cr",
+            "response": "Review narrative without trailer.",
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_resume": "rev-cr",
+            "raise_code": "qoder_result_invalid",
+            "raise_msg": "qodercli failed",
+            "raise_details": {
+                "native_session_id": "rev-cr",
+                "resumable": True,
+                "parsed": {"errors": ["connect EACCES 127.0.0.1:443"]},
+            },
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_resume": "rev-cr",
+            "response": "REVIEW_VERDICT: PASS\nREVIEW_SUMMARY: recovered after retry",
+        },
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state",
+        trial_log_path=tmp_path / "trial.jsonl",
+        quiet=True,
+        transient_retry_delay=0.0,
+        adapter_factory=lambda: adapter,
+    )
+    assert len(adapter.calls) == 4
+    assert adapter.calls[2]["max_turns"] == 1
+    assert adapter.calls[2]["timeout"] == 90
+    assert adapter.calls[3]["max_turns"] == 1
+    assert adapter.calls[3]["timeout"] == 90
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["review_status"] == "PASS"
+    assert report["inferred_verdict"] is False
