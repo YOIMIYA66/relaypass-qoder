@@ -2926,6 +2926,8 @@ def test_extract_partial_stream_telemetry_prefers_error_details(tmp_path: Path):
 
 
 def test_transient_network_drop_warm_resumes_once_and_preserves_first_stdout(tmp_path: Path):
+    from relaypass.store import JobStore
+
     repo = tmp_path / "repo"
     _init_repo(repo)
     state = tmp_path / "state"
@@ -2977,9 +2979,452 @@ def test_transient_network_drop_warm_resumes_once_and_preserves_first_stdout(tmp
     assert any(e["event"] == "transient_resume_retry" for e in events)
 
     run_dir = Path(report["artifacts"]["run_dir"])
+    job = JobStore(state).load_job(report["run_id"])
+    assert [r["round_index"] for r in job["rounds"]] == [1, 2, 3]
+    assert [r["kind"] for r in job["rounds"]] == ["error", "start", "review"]
+
     first_round = run_dir / "rounds" / "round_01"
     assert (first_round / "stdout.jsonl").read_text(encoding="utf-8") == first_stdout
-    assert (first_round / "retry_resume").is_dir()
+    assert json.loads((first_round / "meta.json").read_text(encoding="utf-8"))["status"] == "error"
+    first_prompt = (first_round / "prompt.md").read_text(encoding="utf-8")
+    assert "Fix add()" in first_prompt
+    assert "Continue from where you left off" not in first_prompt
+    assert not (first_round / "retry_resume").exists()
+
+    retry_round = run_dir / "rounds" / "round_02"
+    assert "Continue from where you left off" in (retry_round / "prompt.md").read_text(encoding="utf-8")
+    assert (retry_round / "response.md").is_file()
+    review_round = run_dir / "rounds" / "round_03"
+    assert (review_round / "response.md").is_file()
+
+    assert Path(report["artifacts"]["executor_log"]).resolve() == (retry_round / "response.md").resolve()
+    assert Path(report["artifacts"]["reviewer_log"]).resolve() == (review_round / "response.md").resolve()
+    assert job["rounds"][1]["artifacts_dir"] == str(retry_round)
+    assert job["rounds"][2]["artifacts_dir"] == str(review_round)
+    assert job["last_review"]["round_index"] == 3
+
+    retry_events = [e for e in events if e["event"] == "transient_resume_retry"]
+    assert len(retry_events) == 1
+    assert retry_events[0]["failed_round_index"] == 1
+    assert retry_events[0]["round_index"] == 2
+    assert [e["round_index"] for e in events if e["event"] == "gate_checked"] == [2, 3]
+    review_events = [e for e in events if e["event"] in ("review_started", "review_completed")]
+    assert review_events and all(e["round_index"] == 3 for e in review_events)
+
+
+def test_reply_warm_resume_allocates_sequential_round_and_preserves_failed_artifacts(tmp_path: Path):
+    from relaypass.store import JobStore
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    state_dir = tmp_path / "state"
+    trial_log = tmp_path / "trial.jsonl"
+    first_stdout = json.dumps({"type": "assistant", "message": "reply before drop"}) + "\n"
+
+    first = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-gpt-reply",
+            "response": "Need input.\nRELAY_STATUS: NEED_INPUT\nRELAY_QUESTION: which target?",
+            "credits": 1.0,
+        },
+    ])
+    initial = run_task(
+        cwd=repo,
+        brief="Implement add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=state_dir,
+        trial_log_path=trial_log,
+        quiet=True,
+        adapter_factory=lambda: first,
+    )
+    assert initial["status"] == "NEED_INPUT"
+
+    events: list[dict[str, Any]] = []
+    reply_adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "expect_resume": "ds-gpt-reply",
+            "stdout_jsonl": first_stdout,
+            "raise_code": "qoder_nonzero_exit",
+            "raise_msg": "qodercli failed",
+            "raise_details": {
+                "native_session_id": "ds-gpt-reply",
+                "resumable": True,
+                "parsed": {"credits": 1.5, "errors": ["connect EACCES 127.0.0.1:443"]},
+            },
+        },
+        {
+            "expect_model": "DeepSeek-Flash",
+            "expect_resume": "ds-gpt-reply",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE\nRELAY_SUMMARY: implemented",
+            "credits": 2.5,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-gpt-reply",
+            "response": "LGTM.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: clean",
+            "credits": 3.0,
+        },
+    ])
+    report = reply_task(
+        run_id=initial["run_id"],
+        message="Use addition.",
+        state_dir=state_dir,
+        trial_log_path=trial_log,
+        quiet=True,
+        transient_retry_delay=0.0,
+        adapter_factory=lambda: reply_adapter,
+        on_event=events.append,
+    )
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["review_status"] == "PASS"
+
+    job = JobStore(state_dir).load_job(initial["run_id"])
+    assert [r["round_index"] for r in job["rounds"]] == [1, 2, 3, 4]
+    assert [r["kind"] for r in job["rounds"]] == ["start", "error", "reply", "review"]
+    assert job["credits_summary"]["total_credits"] == pytest.approx(5.5)
+
+    run_dir = Path(report["artifacts"]["run_dir"])
+    failed_round = run_dir / "rounds" / "round_02"
+    recovered_round = run_dir / "rounds" / "round_03"
+    review_round = run_dir / "rounds" / "round_04"
+
+    failed_meta = json.loads((failed_round / "meta.json").read_text(encoding="utf-8"))
+    assert failed_meta["status"] == "error"
+    assert failed_meta["credits"] == pytest.approx(0.5)
+    assert (failed_round / "stdout.jsonl").read_text(encoding="utf-8") == first_stdout
+    failed_prompt = (failed_round / "prompt.md").read_text(encoding="utf-8")
+    assert "Use addition." in failed_prompt
+    assert "Continue from where you left off" not in failed_prompt
+
+    recovered_prompt = (recovered_round / "prompt.md").read_text(encoding="utf-8")
+    assert "Continue from where you left off" in recovered_prompt
+    assert (recovered_round / "response.md").is_file()
+    recovered_summary = json.loads((recovered_round / "summary.json").read_text(encoding="utf-8"))
+    assert recovered_summary["round_index"] == 3
+    assert (review_round / "response.md").is_file()
+
+    assert Path(report["artifacts"]["executor_log"]).resolve() == (recovered_round / "response.md").resolve()
+    assert Path(report["artifacts"]["reviewer_log"]).resolve() == (review_round / "response.md").resolve()
+    assert job["last_review"]["round_index"] == 4
+
+    retry_events = [e for e in events if e["event"] == "transient_resume_retry"]
+    assert len(retry_events) == 1
+    assert retry_events[0]["failed_round_index"] == 2
+    assert retry_events[0]["round_index"] == 3
+    assert [e["round_index"] for e in events if e["event"] == "gate_checked"] == [3, 4]
+    assert [e["round_index"] for e in events if e["event"] == "review_started"] == [4]
+    assert [e["round_index"] for e in events if e["event"] == "review_completed"] == [4]
+
+
+def test_warm_resume_retry_failure_falls_back_with_sequential_rounds(tmp_path: Path):
+    from relaypass.store import JobStore
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    state_dir = tmp_path / "state"
+    trial_log = tmp_path / "trial.jsonl"
+    first_stdout = json.dumps({"type": "assistant", "message": "stage1 before drop"}) + "\n"
+    retry_stdout = json.dumps({"type": "assistant", "message": "warm retry before drop"}) + "\n"
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "stdout_jsonl": first_stdout,
+            "raise_code": "qoder_nonzero_exit",
+            "raise_msg": "qodercli failed",
+            "raise_details": {
+                "native_session_id": "ds-case-a",
+                "resumable": True,
+                "parsed": {"credits": 0.5, "errors": ["connect EACCES 127.0.0.1:443"]},
+            },
+        },
+        {
+            "expect_model": "DeepSeek-Flash",
+            "expect_resume": "ds-case-a",
+            "stdout_jsonl": retry_stdout,
+            "raise_code": "qoder_nonzero_exit",
+            "raise_msg": "qodercli failed",
+            "raise_details": {
+                "native_session_id": "ds-case-a",
+                "resumable": True,
+                "parsed": {"credits": 1.0, "errors": ["connect EACCES 127.0.0.1:443"]},
+            },
+        },
+        {
+            "expect_model": "GLM-5.4",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 2.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-case-a",
+            "response": "LGTM.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: clean",
+            "credits": 3.0,
+        },
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=state_dir,
+        trial_log_path=trial_log,
+        quiet=True,
+        transient_retry_delay=0.0,
+        adapter_factory=lambda: adapter,
+    )
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["review_status"] == "PASS"
+
+    job = JobStore(state_dir).load_job(report["run_id"])
+    assert [r["round_index"] for r in job["rounds"]] == [1, 2, 3, 4]
+    assert [r["kind"] for r in job["rounds"]] == ["error", "error", "start", "review"]
+    run_dir = Path(report["artifacts"]["run_dir"])
+    first_round = run_dir / "rounds" / "round_01"
+    retry_round = run_dir / "rounds" / "round_02"
+    assert (first_round / "stdout.jsonl").read_text(encoding="utf-8") == first_stdout
+    assert (retry_round / "stdout.jsonl").read_text(encoding="utf-8") == retry_stdout
+    first_meta = json.loads((first_round / "meta.json").read_text(encoding="utf-8"))
+    retry_meta = json.loads((retry_round / "meta.json").read_text(encoding="utf-8"))
+    assert first_meta["status"] == "error"
+    assert retry_meta["status"] == "error"
+    assert first_meta["credits"] == pytest.approx(0.5)
+    assert retry_meta["credits"] == pytest.approx(0.5)
+    first_prompt = (first_round / "prompt.md").read_text(encoding="utf-8")
+    retry_prompt = (retry_round / "prompt.md").read_text(encoding="utf-8")
+    assert "Continue from where you left off" not in first_prompt
+    assert "Continue from where you left off" in retry_prompt
+
+    assert sum(a["delta_credits"] for a in report["attempts"]) == pytest.approx(6.0)
+    assert job["credits_summary"]["total_credits"] == pytest.approx(6.0)
+    assert _last_trial_row(trial_log)["total_credits"] == pytest.approx(6.0)
+
+
+def test_reviewer_clarification_and_fix_warm_resume_preserve_failed_rounds(tmp_path: Path):
+    from relaypass.store import JobStore
+
+    # Case B1: Reviewer main-round transient drop recovers in a sequential round.
+    repo_rev = tmp_path / "repo_rev"
+    _init_repo(repo_rev)
+    rev_stdout = json.dumps({"type": "assistant", "message": "reviewer before drop"}) + "\n"
+    rev_adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-b1",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 1.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "stdout_jsonl": rev_stdout,
+            "raise_code": "qoder_nonzero_exit",
+            "raise_msg": "qodercli failed",
+            "raise_details": {
+                "native_session_id": "rev-b1",
+                "resumable": True,
+                "parsed": {"credits": 1.0, "errors": ["connect EACCES 127.0.0.1:443"]},
+            },
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_resume": "rev-b1",
+            "response": "LGTM.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: recovered",
+            "credits": 2.0,
+        },
+    ])
+    rev_events: list[dict[str, Any]] = []
+    rev_report = run_task(
+        cwd=repo_rev,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state_rev",
+        trial_log_path=tmp_path / "trial_rev.jsonl",
+        quiet=True,
+        transient_retry_delay=0.0,
+        adapter_factory=lambda: rev_adapter,
+        on_event=rev_events.append,
+    )
+    assert rev_report["status"] == "READY_FOR_COORDINATOR"
+    assert rev_report["review_status"] == "PASS"
+    rev_job = JobStore(tmp_path / "state_rev").load_job(rev_report["run_id"])
+    assert [r["round_index"] for r in rev_job["rounds"]] == [1, 2, 3]
+    rev_run_dir = Path(rev_report["artifacts"]["run_dir"])
+    rev_failed_dir = rev_run_dir / "rounds" / "round_02"
+    rev_recovered_dir = rev_run_dir / "rounds" / "round_03"
+    assert json.loads((rev_failed_dir / "meta.json").read_text(encoding="utf-8"))["status"] == "error"
+    assert (rev_failed_dir / "stdout.jsonl").read_text(encoding="utf-8") == rev_stdout
+    assert "Continue from where you left off" not in (rev_failed_dir / "prompt.md").read_text(encoding="utf-8")
+    assert "Continue from where you left off" in (rev_recovered_dir / "prompt.md").read_text(encoding="utf-8")
+    assert (rev_recovered_dir / "response.md").is_file()
+    assert rev_job["last_review"]["round_index"] == 3
+    assert Path(rev_report["artifacts"]["reviewer_log"]).resolve() == (rev_recovered_dir / "response.md").resolve()
+    rev_retry_events = [e for e in rev_events if e["event"] == "transient_resume_retry"]
+    assert len(rev_retry_events) == 1
+    assert rev_retry_events[0]["failed_round_index"] == 2
+    assert rev_retry_events[0]["round_index"] == 3
+    assert [e["round_index"] for e in rev_events if e["event"] == "gate_checked"] == [1, 3]
+    assert [e["round_index"] for e in rev_events if e["event"] == "review_completed"] == [3]
+
+    # Case B2: Clarification transient drop recovers in a sequential round.
+    repo_clar = tmp_path / "repo_clar"
+    _init_repo(repo_clar)
+    clar_stdout = json.dumps({"type": "assistant", "message": "clarification before drop"}) + "\n"
+    clar_adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-b2",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 1.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-b2",
+            "response": "Review narrative without trailer.",
+            "credits": 2.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_resume": "rev-b2",
+            "stdout_jsonl": clar_stdout,
+            "raise_code": "qoder_nonzero_exit",
+            "raise_msg": "qodercli failed",
+            "raise_details": {
+                "native_session_id": "rev-b2",
+                "resumable": True,
+                "parsed": {"credits": 3.0, "errors": ["connect EACCES 127.0.0.1:443"]},
+            },
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_resume": "rev-b2",
+            "response": "REVIEW_VERDICT: PASS\nREVIEW_SUMMARY: recovered after retry",
+            "credits": 4.0,
+        },
+    ])
+    clar_events: list[dict[str, Any]] = []
+    clar_report = run_task(
+        cwd=repo_clar,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state_clar",
+        trial_log_path=tmp_path / "trial_clar.jsonl",
+        quiet=True,
+        transient_retry_delay=0.0,
+        adapter_factory=lambda: clar_adapter,
+        on_event=clar_events.append,
+    )
+    assert clar_report["status"] == "READY_FOR_COORDINATOR"
+    assert clar_report["review_status"] == "PASS"
+    clar_job = JobStore(tmp_path / "state_clar").load_job(clar_report["run_id"])
+    assert [r["round_index"] for r in clar_job["rounds"]] == [1, 2, 3, 4]
+    clar_run_dir = Path(clar_report["artifacts"]["run_dir"])
+    clar_failed_dir = clar_run_dir / "rounds" / "round_03"
+    clar_recovered_dir = clar_run_dir / "rounds" / "round_04"
+    assert json.loads((clar_failed_dir / "meta.json").read_text(encoding="utf-8"))["status"] == "error"
+    assert (clar_failed_dir / "stdout.jsonl").read_text(encoding="utf-8") == clar_stdout
+    assert "Continue from where you left off" not in (clar_failed_dir / "prompt.md").read_text(encoding="utf-8")
+    assert "Continue from where you left off" in (clar_recovered_dir / "prompt.md").read_text(encoding="utf-8")
+    assert (clar_recovered_dir / "response.md").is_file()
+    assert json.loads((clar_recovered_dir / "summary.json").read_text(encoding="utf-8"))["round_index"] == 4
+    assert clar_job["last_review"]["round_index"] == 4
+    clar_retry_events = [e for e in clar_events if e["event"] == "transient_resume_retry"]
+    assert len(clar_retry_events) == 1
+    assert clar_retry_events[0]["failed_round_index"] == 3
+    assert clar_retry_events[0]["round_index"] == 4
+    clar_completed = [e for e in clar_events if e["event"] == "review_completed"]
+    assert clar_completed[-1]["round_index"] == 4
+    assert clar_completed[-1].get("clarification") is True
+
+    # Case B3: Fix-round transient drop recovers in a sequential round.
+    repo_fix = tmp_path / "repo_fix"
+    _init_repo(repo_fix)
+    fix_stdout = json.dumps({"type": "assistant", "message": "fix before drop"}) + "\n"
+    fix_adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-b3",
+            "writes": {"src/app.py": "def add(a, b):\n    return a * b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 1.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-b3",
+            "response": "- **P1 — Multiplies instead of adds**: src/app.py:2\nREVIEW_VERDICT: CHANGES_REQUESTED\nREVIEW_SUMMARY: use +",
+            "credits": 1.0,
+        },
+        {
+            "expect_model": "DeepSeek-Flash",
+            "expect_resume": "ds-b3",
+            "stdout_jsonl": fix_stdout,
+            "raise_code": "qoder_nonzero_exit",
+            "raise_msg": "qodercli failed",
+            "raise_details": {
+                "native_session_id": "ds-b3",
+                "resumable": True,
+                "parsed": {"credits": 2.0, "errors": ["connect EACCES 127.0.0.1:443"]},
+            },
+        },
+        {
+            "expect_model": "DeepSeek-Flash",
+            "expect_resume": "ds-b3",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Fixed.\nRELAY_STATUS: DONE",
+            "credits": 3.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_resume": "rev-b3",
+            "response": "Resolved.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: clean",
+            "credits": 4.0,
+        },
+    ])
+    fix_events: list[dict[str, Any]] = []
+    fix_report = run_task(
+        cwd=repo_fix,
+        brief="Fix add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=tmp_path / "state_fix",
+        trial_log_path=tmp_path / "trial_fix.jsonl",
+        quiet=True,
+        transient_retry_delay=0.0,
+        adapter_factory=lambda: fix_adapter,
+        on_event=fix_events.append,
+    )
+    assert fix_report["status"] == "READY_FOR_COORDINATOR"
+    assert fix_report["review_status"] == "PASS"
+    assert fix_report["fix_rounds"] == 1
+    fix_job = JobStore(tmp_path / "state_fix").load_job(fix_report["run_id"])
+    assert [r["round_index"] for r in fix_job["rounds"]] == [1, 2, 3, 4, 5]
+    assert [r["kind"] for r in fix_job["rounds"]] == ["start", "review", "error", "reply", "review"]
+    fix_run_dir = Path(fix_report["artifacts"]["run_dir"])
+    fix_failed_dir = fix_run_dir / "rounds" / "round_03"
+    fix_recovered_dir = fix_run_dir / "rounds" / "round_04"
+    fix_review_dir = fix_run_dir / "rounds" / "round_05"
+    assert json.loads((fix_failed_dir / "meta.json").read_text(encoding="utf-8"))["status"] == "error"
+    assert (fix_failed_dir / "stdout.jsonl").read_text(encoding="utf-8") == fix_stdout
+    assert "Continue from where you left off" not in (fix_failed_dir / "prompt.md").read_text(encoding="utf-8")
+    assert "Continue from where you left off" in (fix_recovered_dir / "prompt.md").read_text(encoding="utf-8")
+    assert (fix_recovered_dir / "response.md").is_file()
+    assert json.loads((fix_recovered_dir / "summary.json").read_text(encoding="utf-8"))["round_index"] == 4
+    assert fix_job["last_review"]["round_index"] == 5
+    assert Path(fix_report["artifacts"]["executor_log"]).resolve() == (fix_recovered_dir / "response.md").resolve()
+    assert Path(fix_report["artifacts"]["reviewer_log"]).resolve() == (fix_review_dir / "response.md").resolve()
+    fix_retry_events = [e for e in fix_events if e["event"] == "transient_resume_retry"]
+    assert len(fix_retry_events) == 1
+    assert fix_retry_events[0]["failed_round_index"] == 3
+    assert fix_retry_events[0]["round_index"] == 4
+    assert [e["round_index"] for e in fix_events if e["event"] == "gate_checked"] == [1, 2, 4, 5]
+    assert [e["round_index"] for e in fix_events if e["event"] == "review_completed"] == [2, 5]
 
 
 def test_non_network_stop_does_not_warm_resume(tmp_path: Path):
@@ -3077,7 +3522,7 @@ def test_v070_reuses_upstream_relaypass_171_primitives():
     import relaypass_qoder
     from relaypass_qoder import router
 
-    assert relaypass_qoder.__version__ == "0.7.6"
+    assert relaypass_qoder.__version__ == "0.7.7"
     assert router._blocking_findings is extract_blocking_findings
     assert router._capture_text_files is capture_text_files
     assert router._build_incremental_fix_diff is build_incremental_fix_diff
@@ -4366,3 +4811,612 @@ def test_clarification_transient_network_retry_enforces_per_attempt_budget(tmp_p
     assert report["status"] == "READY_FOR_COORDINATOR"
     assert report["review_status"] == "PASS"
     assert report["inferred_verdict"] is False
+
+
+def _last_trial_row(trial_log: Path) -> dict[str, Any]:
+    rows = [json.loads(ln) for ln in trial_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    return rows[-1]
+
+
+def test_abnormal_clarification_preserves_reviewer_credits_and_failed_round(tmp_path: Path):
+    from relaypass.store import JobStore
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    state_dir = tmp_path / "state"
+    trial_log = tmp_path / "trial.jsonl"
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-clar-fail",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 2.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-clar-fail",
+            "response": "Review narrative without trailer.",
+            "credits": 3.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_resume": "rev-clar-fail",
+            "response": "REVIEW_VERDICT: PASS\nREVIEW_SUMMARY: ok",
+            "credits": 4.0,
+            "verified_effort": None,
+        },
+    ])
+    with pytest.raises(RelayError) as exc_info:
+        run_task(
+            cwd=repo,
+            brief="Implement add()",
+            task_type="backend_and_debug",
+            allow_globs=["src/app.py"],
+            state_dir=state_dir,
+            trial_log_path=trial_log,
+            quiet=True,
+            adapter_factory=lambda: adapter,
+        )
+    assert exc_info.value.code == "effort_unverified"
+    row = _last_trial_row(trial_log)
+    attempts = row["attempts"]
+    assert sum(a["delta_credits"] for a in attempts) == pytest.approx(6.0)
+    assert row["executor_credits"] == pytest.approx(2.0)
+    assert row["reviewer_credits"] == pytest.approx(3.0)
+    assert row["failed_credits"] == pytest.approx(1.0)
+    assert row["total_credits"] == pytest.approx(6.0)
+    job = JobStore(state_dir).load_job(row["run_id"])
+    assert job["credits_summary"]["total_credits"] == pytest.approx(6.0)
+    failed_rounds = [r for r in job["rounds"] if r.get("error_code") == "effort_unverified"]
+    assert len(failed_rounds) == 1
+    assert failed_rounds[0]["credits"] == pytest.approx(1.0)
+
+
+def test_effort_verification_failure_credits_and_unknown_semantics(tmp_path: Path):
+    from relaypass.store import JobStore
+
+    def run_err(adapter: ScriptedQoderAdapter, name: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        repo = tmp_path / f"repo_{name}"
+        _init_repo(repo)
+        state_dir = tmp_path / f"state_{name}"
+        trial_log = tmp_path / f"trial_{name}.jsonl"
+        with pytest.raises(RelayError):
+            run_task(
+                cwd=repo,
+                brief="Implement add()",
+                task_type="backend_and_debug",
+                allow_globs=["src/app.py"],
+                state_dir=state_dir,
+                trial_log_path=trial_log,
+                quiet=True,
+                adapter_factory=lambda: adapter,
+            )
+        row = _last_trial_row(trial_log)
+        return row, JobStore(state_dir).load_job(row["run_id"])
+
+    stage1_known = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-eff-stage1",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 2.0,
+            "verified_effort": "low",
+        },
+    ])
+    row1, job1 = run_err(stage1_known, "stage1_known")
+    assert row1["failed_credits"] == pytest.approx(2.0)
+    assert row1["total_credits"] == pytest.approx(2.0)
+    assert sum(a["delta_credits"] for a in row1["attempts"]) == pytest.approx(2.0)
+    assert job1["credits_summary"]["total_credits"] == pytest.approx(2.0)
+
+    reviewer_known = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-eff-rev",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 2.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-eff-rev",
+            "response": "LGTM.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: ok",
+            "credits": 3.0,
+            "verified_effort": "low",
+        },
+    ])
+    row2, job2 = run_err(reviewer_known, "reviewer_known")
+    assert row2["failed_credits"] == pytest.approx(3.0)
+    assert row2["total_credits"] == pytest.approx(5.0)
+    assert sum(a["delta_credits"] for a in row2["attempts"]) == pytest.approx(5.0)
+    assert job2["credits_summary"]["total_credits"] == pytest.approx(5.0)
+
+    stage1_unknown = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-eff-unk",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": None,
+            "verified_effort": None,
+        },
+    ])
+    row3, job3 = run_err(stage1_unknown, "stage1_unknown")
+    assert all(a["delta_credits"] is None for a in row3["attempts"])
+    assert row3["failed_credits"] is None
+    assert row3["total_credits"] is None
+    assert job3["credits_summary"]["total_credits"] is None
+
+    reviewer_unknown = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-eff-unk2",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": None,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-eff-unk2",
+            "response": "LGTM.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: ok",
+            "credits": None,
+            "verified_effort": None,
+        },
+    ])
+    row4, job4 = run_err(reviewer_unknown, "reviewer_unknown")
+    assert all(a["delta_credits"] is None for a in row4["attempts"])
+    assert row4["failed_credits"] is None
+    assert row4["total_credits"] is None
+    assert job4["credits_summary"]["total_credits"] is None
+
+
+def test_normal_and_recoverable_clarification_credit_consistency(tmp_path: Path):
+    from relaypass.store import JobStore
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    state_dir = tmp_path / "state"
+    trial_log = tmp_path / "trial.jsonl"
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-norm",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 2.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-norm",
+            "response": "Review narrative without trailer.",
+            "credits": 3.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_resume": "rev-norm",
+            "response": "REVIEW_VERDICT: PASS\nREVIEW_SUMMARY: ok",
+            "credits": 4.0,
+        },
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Implement add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=state_dir,
+        trial_log_path=trial_log,
+        quiet=True,
+        adapter_factory=lambda: adapter,
+    )
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["review_status"] == "PASS"
+    assert report["reviewer"]["credits"] == pytest.approx(4.0)
+    attempts_sum = sum(a["delta_credits"] for a in report["attempts"])
+    assert attempts_sum == pytest.approx(6.0)
+    row = _last_trial_row(trial_log)
+    assert row["total_credits"] == pytest.approx(6.0)
+    job = JobStore(state_dir).load_job(report["run_id"])
+    assert job["credits_summary"]["total_credits"] == pytest.approx(6.0)
+
+    repo_rec = tmp_path / "repo_rec"
+    _init_repo(repo_rec)
+    state_rec = tmp_path / "state_rec"
+    trial_rec = tmp_path / "trial_rec.jsonl"
+    recovery_adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-rec",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 2.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-rec",
+            "response": "Review narrative without trailer.",
+            "credits": 3.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_resume": "rev-rec",
+            "raise_code": "qoder_nonzero_exit",
+            "raise_msg": "clarification failed",
+            "raise_details": {
+                "native_session_id": "rev-rec",
+                "parsed": {"credits": 4.0},
+            },
+        },
+        {
+            "expect_model": "DeepSeek-Flash",
+            "expect_resume": "ds-rec",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n    # fixed\n"},
+            "response": "Fixed.\nRELAY_STATUS: DONE",
+            "credits": 3.5,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_resume": "rev-rec",
+            "response": "REVIEW_VERDICT: PASS\nREVIEW_SUMMARY: fixed",
+            "credits": 5.5,
+        },
+    ])
+    report_rec = run_task(
+        cwd=repo_rec,
+        brief="Implement add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=state_rec,
+        trial_log_path=trial_rec,
+        quiet=True,
+        adapter_factory=lambda: recovery_adapter,
+    )
+    assert report_rec["status"] == "READY_FOR_COORDINATOR"
+    assert report_rec["review_status"] == "PASS"
+    rec_attempts_sum = sum(a["delta_credits"] for a in report_rec["attempts"])
+    assert rec_attempts_sum == pytest.approx(9.0)
+    assert report_rec["failed_credits"] == pytest.approx(1.0)
+    rec_row = _last_trial_row(trial_rec)
+    assert rec_row["failed_credits"] == pytest.approx(1.0)
+    assert rec_row["total_credits"] == pytest.approx(9.0)
+    rec_job = JobStore(state_rec).load_job(report_rec["run_id"])
+    assert rec_job["credits_summary"]["total_credits"] == pytest.approx(9.0)
+
+
+def test_transient_network_retry_records_partial_credits(tmp_path: Path):
+    from relaypass.store import JobStore
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    state_dir = tmp_path / "state"
+    trial_log = tmp_path / "trial.jsonl"
+    adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "raise_code": "qoder_nonzero_exit",
+            "raise_msg": "qodercli failed",
+            "raise_details": {
+                "native_session_id": "ds-net",
+                "resumable": True,
+                "parsed": {"credits": 1.5, "errors": ["connect EACCES 127.0.0.1:443"]},
+            },
+        },
+        {
+            "expect_model": "DeepSeek-Flash",
+            "expect_resume": "ds-net",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 2.5,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-net",
+            "response": "LGTM.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: clean",
+            "credits": 3.0,
+        },
+    ])
+    report = run_task(
+        cwd=repo,
+        brief="Implement add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=state_dir,
+        trial_log_path=trial_log,
+        quiet=True,
+        transient_retry_delay=0.0,
+        adapter_factory=lambda: adapter,
+    )
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["review_status"] == "PASS"
+    assert sum(a["delta_credits"] for a in report["attempts"]) == pytest.approx(5.5)
+    assert report["failed_credits"] == pytest.approx(1.5)
+    assert report["executor"]["credits"] == pytest.approx(1.0)
+    assert report["reviewer"]["credits"] == pytest.approx(3.0)
+    row = _last_trial_row(trial_log)
+    assert row["total_credits"] == pytest.approx(5.5)
+    job = JobStore(state_dir).load_job(report["run_id"])
+    assert job["credits_summary"]["total_credits"] == pytest.approx(5.5)
+
+    repo_clar = tmp_path / "repo_clar"
+    _init_repo(repo_clar)
+    state_clar = tmp_path / "state_clar"
+    trial_clar = tmp_path / "trial_clar.jsonl"
+    clar_adapter = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-cnet",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 2.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-cnet",
+            "response": "Review narrative without trailer.",
+            "credits": 3.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_resume": "rev-cnet",
+            "raise_code": "qoder_nonzero_exit",
+            "raise_msg": "qodercli failed",
+            "raise_details": {
+                "native_session_id": "rev-cnet",
+                "resumable": True,
+                "parsed": {"credits": 3.4, "errors": ["connect EACCES 127.0.0.1:443"]},
+            },
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_resume": "rev-cnet",
+            "response": "REVIEW_VERDICT: PASS\nREVIEW_SUMMARY: recovered",
+            "credits": 4.0,
+        },
+    ])
+    clar_report = run_task(
+        cwd=repo_clar,
+        brief="Implement add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=state_clar,
+        trial_log_path=trial_clar,
+        quiet=True,
+        transient_retry_delay=0.0,
+        adapter_factory=lambda: clar_adapter,
+    )
+    assert clar_report["status"] == "READY_FOR_COORDINATOR"
+    assert clar_report["review_status"] == "PASS"
+    assert sum(a["delta_credits"] for a in clar_report["attempts"]) == pytest.approx(6.0)
+    assert clar_report["failed_credits"] == pytest.approx(0.4)
+    clar_row = _last_trial_row(trial_clar)
+    assert clar_row["total_credits"] == pytest.approx(6.0)
+    clar_job = JobStore(state_clar).load_job(clar_report["run_id"])
+    assert clar_job["credits_summary"]["total_credits"] == pytest.approx(6.0)
+
+
+def test_multi_reply_trial_metrics_record_incremental_credits(tmp_path: Path):
+    from relaypass.store import JobStore
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    state_dir = tmp_path / "state"
+    trial_log = tmp_path / "trial.jsonl"
+    first = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-multi",
+            "response": "Need input.\nRELAY_STATUS: NEED_INPUT\nRELAY_QUESTION: which?",
+            "credits": 2.0,
+        },
+    ])
+    initial = run_task(
+        cwd=repo,
+        brief="Implement add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=state_dir,
+        trial_log_path=trial_log,
+        quiet=True,
+        adapter_factory=lambda: first,
+    )
+    assert initial["status"] == "NEED_INPUT"
+
+    reply1 = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "expect_resume": "ds-multi",
+            "response": "Still need input.\nRELAY_STATUS: NEED_INPUT\nRELAY_QUESTION: still which?",
+            "credits": 3.5,
+        },
+    ])
+    second = reply_task(
+        run_id=initial["run_id"],
+        message="Still deciding.",
+        state_dir=state_dir,
+        trial_log_path=trial_log,
+        quiet=True,
+        adapter_factory=lambda: reply1,
+    )
+    assert second["status"] == "NEED_INPUT"
+
+    reply2 = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "expect_resume": "ds-multi",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Done.\nRELAY_STATUS: DONE",
+            "credits": 5.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-multi",
+            "response": "Review narrative without trailer.",
+            "credits": 3.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "expect_resume": "rev-multi",
+            "response": "REVIEW_VERDICT: PASS\nREVIEW_SUMMARY: ok",
+            "credits": 4.0,
+        },
+    ])
+    third = reply_task(
+        run_id=initial["run_id"],
+        message="Use addition.",
+        state_dir=state_dir,
+        trial_log_path=trial_log,
+        quiet=True,
+        adapter_factory=lambda: reply2,
+    )
+    assert third["status"] == "READY_FOR_COORDINATOR"
+    assert third["review_status"] == "PASS"
+
+    rows = [json.loads(ln) for ln in trial_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert [r["total_credits"] for r in rows] == [pytest.approx(2.0), pytest.approx(1.5), pytest.approx(5.5)]
+    assert load_trial_stats(trial_log)["total_credits"] == pytest.approx(9.0)
+    job = JobStore(state_dir).load_job(initial["run_id"])
+    assert job["credits_summary"]["total_credits"] == pytest.approx(9.0)
+
+
+def test_reply_restore_clears_stale_patch_without_touching_siblings(tmp_path: Path):
+    from relaypass.store import JobStore
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    original = (repo / "src" / "app.py").read_bytes().decode("utf-8")
+    state_dir = tmp_path / "state"
+    trial_log = tmp_path / "trial.jsonl"
+    sibling_dir = state_dir / "jobs" / "qoder-sibling"
+    sibling_dir.mkdir(parents=True)
+    sibling_patch = sibling_dir / "changes.patch"
+    sibling_patch.write_text("sibling-patch-content\n", encoding="utf-8")
+
+    first = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-patch",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Need input.\nRELAY_STATUS: NEED_INPUT\nRELAY_QUESTION: which?",
+            "credits": 1.0,
+        },
+    ])
+    initial = run_task(
+        cwd=repo,
+        brief="Implement add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=state_dir,
+        trial_log_path=trial_log,
+        quiet=True,
+        adapter_factory=lambda: first,
+    )
+    assert initial["status"] == "NEED_INPUT"
+    run_dir = state_dir / "jobs" / initial["run_id"]
+    patch_file = run_dir / "changes.patch"
+    assert patch_file.is_file()
+    assert initial["patch_path"] is not None
+    assert Path(initial["patch_path"]).resolve() == patch_file.resolve()
+    job_before = JobStore(state_dir).load_job(initial["run_id"])
+    assert job_before["patch_path"] is not None
+    assert Path(job_before["patch_path"]).resolve() == patch_file.resolve()
+    round1_response = run_dir / "rounds" / "round_01" / "response.md"
+    assert round1_response.is_file()
+
+    second = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "expect_resume": "ds-patch",
+            "writes": {"src/app.py": original},
+            "response": "Restored.\nRELAY_STATUS: DONE",
+            "credits": 1.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-patch",
+            "response": "LGTM.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: clean",
+            "credits": 1.0,
+        },
+    ])
+    report = reply_task(
+        run_id=initial["run_id"],
+        message="Restore original file.",
+        state_dir=state_dir,
+        trial_log_path=trial_log,
+        quiet=True,
+        adapter_factory=lambda: second,
+    )
+    assert report["status"] == "READY_FOR_COORDINATOR"
+    assert report["touched_files"] == []
+    assert report["patch_path"] is None
+    job_after = JobStore(state_dir).load_job(initial["run_id"])
+    assert job_after["touched_files"] == []
+    assert job_after["patch_path"] is None
+    assert not patch_file.exists()
+    assert round1_response.is_file()
+    assert sibling_patch.is_file()
+    assert sibling_patch.read_text(encoding="utf-8") == "sibling-patch-content\n"
+
+
+def test_unhandled_error_after_reply_restore_clears_stale_patch(tmp_path: Path):
+    from relaypass.store import JobStore
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    original = (repo / "src" / "app.py").read_bytes().decode("utf-8")
+    state_dir = tmp_path / "state"
+    trial_log = tmp_path / "trial.jsonl"
+    first = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "session_id": "ds-err",
+            "writes": {"src/app.py": "def add(a, b):\n    return a + b\n"},
+            "response": "Need input.\nRELAY_STATUS: NEED_INPUT\nRELAY_QUESTION: which?",
+            "credits": 1.0,
+        },
+    ])
+    initial = run_task(
+        cwd=repo,
+        brief="Implement add()",
+        task_type="backend_and_debug",
+        allow_globs=["src/app.py"],
+        state_dir=state_dir,
+        trial_log_path=trial_log,
+        quiet=True,
+        adapter_factory=lambda: first,
+    )
+    assert initial["status"] == "NEED_INPUT"
+    run_dir = state_dir / "jobs" / initial["run_id"]
+    patch_file = run_dir / "changes.patch"
+    assert patch_file.is_file()
+
+    second = ScriptedQoderAdapter([
+        {
+            "expect_model": "DeepSeek-Flash",
+            "expect_resume": "ds-err",
+            "writes": {"src/app.py": original},
+            "response": "Restored.\nRELAY_STATUS: DONE",
+            "credits": 1.0,
+        },
+        {
+            "expect_model": "Qwen4-Max",
+            "session_id": "rev-err",
+            "response": "LGTM.\nREVIEW_VERDICT: PASS\nREVIEW_SUMMARY: clean",
+            "credits": 1.0,
+            "verified_effort": None,
+        },
+    ])
+    with pytest.raises(RelayError) as exc_info:
+        reply_task(
+            run_id=initial["run_id"],
+            message="Restore original file.",
+            state_dir=state_dir,
+            trial_log_path=trial_log,
+            quiet=True,
+            adapter_factory=lambda: second,
+        )
+    assert exc_info.value.code == "effort_unverified"
+    job = JobStore(state_dir).load_job(initial["run_id"])
+    assert job["touched_files"] == []
+    assert job["patch_path"] is None
+    assert not patch_file.exists()

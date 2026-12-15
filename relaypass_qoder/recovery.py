@@ -7,6 +7,7 @@ import inspect
 import json
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -16,7 +17,7 @@ from relaypass.core import RelayError, RoundResult
 
 from .config import resolve_effort_strict
 from .reporting import record_failed_round
-from .telemetry import _read_transcript_context_window
+from .telemetry import _is_number, _read_transcript_context_window
 
 if TYPE_CHECKING:
     from .context import RunContext
@@ -257,6 +258,46 @@ def _verify_effort_post_round(result: RoundResult, requested_effort: str) -> Non
             )
 
 
+def verify_round_effort(
+    ctx: RunContext,
+    *,
+    result: RoundResult,
+    requested_effort: str,
+    round_dir: Path,
+    round_index: int,
+    prompt: str,
+    resume_session_id: str | None = None,
+) -> None:
+    try:
+        ctx.ledger.verify_accounted_effort(result, requested_effort)
+    except RelayError as exc:
+        raw_delta = ctx.ledger.attempts[-1].get("delta_credits") if ctx.ledger.attempts else None
+        delta = float(raw_delta) if _is_number(raw_delta) else None
+        record_failed_round(
+            ctx,
+            round_dir,
+            round_index=round_index,
+            model=result.model,
+            effort=result.effort or requested_effort,
+            role=result.role,
+            prompt=prompt,
+            exc=exc,
+            delta_credits=delta,
+            duration_ms=result.duration_ms,
+            resume_session_id=result.native_session_id or resume_session_id,
+            result=result,
+        )
+        raise
+
+
+@dataclass(frozen=True, slots=True)
+class ResilientRoundOutcome:
+    result: RoundResult
+    round_dir: Path
+    round_index: int
+    prompt: str
+
+
 def run_round_resilient(
     ctx: RunContext,
     *,
@@ -265,7 +306,7 @@ def run_round_resilient(
     stage: str,
     round_index: int,
     **kwargs: Any,
-) -> RoundResult:
+) -> ResilientRoundOutcome:
     if ctx.calls.max_turns_supported and "max_turns" not in kwargs:
         effective_max_turns = ctx.calls.max_turns_for(str(kwargs.get("model") or ""))
         if effective_max_turns is not None:
@@ -281,12 +322,13 @@ def run_round_resilient(
         started_at: float,
         record_dir: Path,
         call_kwargs: dict[str, Any] | None = None,
+        record_round_index: int | None = None,
     ) -> None:
         active_kwargs = call_kwargs if call_kwargs is not None else kwargs
         record_failed_round(
             ctx,
             record_dir,
-            round_index=round_index,
+            round_index=round_index if record_round_index is None else record_round_index,
             model=active_kwargs.get("model"),
             effort=active_kwargs.get("effort"),
             role=active_kwargs.get("role"),
@@ -301,7 +343,12 @@ def run_round_resilient(
     try:
         result = ctx.adapter.run_round(round_dir=round_dir, **kwargs)
         ctx.ledger.account_attempt(stage=stage, started=started, result=result, **kwargs)
-        return result
+        return ResilientRoundOutcome(
+            result=result,
+            round_dir=round_dir,
+            round_index=round_index,
+            prompt=str(kwargs.get("prompt") or ""),
+        )
     except RelayError as exc:
         enriched = _enrich_qoder_error(exc, round_dir)
         delta = ctx.ledger.account_attempt(
@@ -312,32 +359,43 @@ def run_round_resilient(
         )
         resume_sid = _is_resumable_network_error(enriched)
         if resume_sid is not None:
+            _record_failure(enriched, delta, started, round_dir, record_round_index=round_index)
             ctx.progress(
                 f"{label}: transient network drop ({enriched.code}); warm-resuming session {resume_sid[:8]} once...",
             )
             if ctx.calls.transient_retry_delay > 0:
                 time.sleep(ctx.calls.transient_retry_delay)
+            ctx.round_seq += 1
+            retry_round_index = ctx.round_seq
+            retry_dir = ctx.store.round_dir(ctx.rid, retry_round_index)
+            retry_dir.mkdir(parents=True, exist_ok=True)
             ctx.emit_phase(
                 "transient_resume_retry",
                 stage=stage,
                 model=kwargs.get("model"),
                 session_id=resume_sid,
                 error_code=enriched.code,
+                failed_round_index=round_index,
+                round_index=retry_round_index,
             )
-            retry_dir = round_dir / "retry_resume"
-            retry_dir.mkdir(parents=True, exist_ok=True)
             retry_kwargs = dict(kwargs)
             retry_kwargs["resume_session_id"] = resume_sid
-            retry_kwargs["prompt"] = (
+            retry_prompt = (
                 "The previous turn was interrupted by a transient network error before completion. "
                 "Continue from where you left off in this session, verify your work, and finish with the "
                 "required final trailer."
             )
+            retry_kwargs["prompt"] = retry_prompt
             retry_started = time.perf_counter()
             try:
                 result = ctx.adapter.run_round(round_dir=retry_dir, **retry_kwargs)
                 ctx.ledger.account_attempt(stage=stage, started=retry_started, result=result, **retry_kwargs)
-                return result
+                return ResilientRoundOutcome(
+                    result=result,
+                    round_dir=retry_dir,
+                    round_index=retry_round_index,
+                    prompt=retry_prompt,
+                )
             except RelayError as retry_exc:
                 retry_enriched = _enrich_qoder_error(retry_exc, retry_dir)
                 retry_delta = ctx.ledger.account_attempt(
@@ -346,7 +404,14 @@ def run_round_resilient(
                     error=retry_enriched,
                     **retry_kwargs,
                 )
-                _record_failure(retry_enriched, retry_delta, retry_started, retry_dir, retry_kwargs)
+                _record_failure(
+                    retry_enriched,
+                    retry_delta,
+                    retry_started,
+                    retry_dir,
+                    retry_kwargs,
+                    record_round_index=retry_round_index,
+                )
                 raise retry_enriched from exc
         if not _is_zero_turn_transient_error(enriched):
             _record_failure(enriched, delta, started, round_dir)
@@ -358,7 +423,12 @@ def run_round_resilient(
         try:
             result = ctx.adapter.run_round(round_dir=round_dir, **kwargs)
             ctx.ledger.account_attempt(stage=stage, started=started, result=result, **kwargs)
-            return result
+            return ResilientRoundOutcome(
+                result=result,
+                round_dir=round_dir,
+                round_index=round_index,
+                prompt=str(kwargs.get("prompt") or ""),
+            )
         except RelayError as exc2:
             exc2 = _enrich_qoder_error(exc2, round_dir)
             delta2 = ctx.ledger.account_attempt(

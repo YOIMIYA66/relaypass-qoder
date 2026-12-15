@@ -19,6 +19,7 @@ from . import __version__
 from .telemetry import (
     _build_credits_summary,
     _extract_partial_stream_telemetry,
+    _result_permission_denials,
     _unaccounted_timeout_rounds,
 )
 
@@ -51,6 +52,18 @@ def _cap_display_findings(findings: list[str], *, limit: int = _REPORT_FINDINGS_
     advisories = [item for item in unique if item not in blocking_set]
     remaining = max(0, limit - len(blocking))
     return blocking + advisories[:remaining]
+
+
+def _sync_current_patch(ctx: RunContext, touched_files: list[str]) -> str | None:
+    patch_file = ctx.run_dir / "changes.patch"
+    if touched_files:
+        ctx.patch_path = export_worktree_patch(ctx.exec_cwd, touched_files, patch_file)
+    else:
+        ctx.patch_path = None
+    if ctx.patch_path is None:
+        with contextlib.suppress(OSError):
+            patch_file.unlink(missing_ok=True)
+    return ctx.patch_path
 
 
 def _progress(quiet: bool, msg: str) -> None:
@@ -235,6 +248,7 @@ def record_failed_round(
     delta_credits: float | None,
     duration_ms: int,
     resume_session_id: str | None,
+    result: RoundResult | None = None,
 ) -> None:
     if ctx.job_record is None:
         return
@@ -246,17 +260,27 @@ def record_failed_round(
     else:
         status = kind = "error"
     telemetry = _extract_partial_stream_telemetry(exc, rdir)
+    perm_denials = telemetry["permission_denials_count"]
+    if result is not None:
+        perm_denials = max(perm_denials, _result_permission_denials(result))
     raw_exit = details.get("exit_code")
-    try:
-        exit_code = int(raw_exit) if raw_exit is not None else -1
-    except (TypeError, ValueError):
-        exit_code = -1
+    if result is not None:
+        exit_code = int(result.exit_code)
+    else:
+        try:
+            exit_code = int(raw_exit) if raw_exit is not None else -1
+        except (TypeError, ValueError):
+            exit_code = -1
     native_sid = details.get("native_session_id")
     if not isinstance(native_sid, str) or not native_sid:
         native_sid = resume_session_id
 
     rdir.mkdir(parents=True, exist_ok=True)
     (rdir / "prompt.md").write_text(prompt, encoding="utf-8", newline="\n")
+    response_path = ""
+    if result is not None and result.response_text:
+        response_path = str(rdir / "response.md")
+        (rdir / "response.md").write_text(result.response_text, encoding="utf-8", newline="\n")
     meta = {
         "status": status,
         "error_code": exc.code,
@@ -268,7 +292,7 @@ def record_failed_round(
         "tool_calls": telemetry["tool_calls"],
         "last_tool": telemetry["last_tool"],
         "stdout_bytes": telemetry["stdout_bytes"],
-        "permission_denials_count": telemetry["permission_denials_count"],
+        "permission_denials_count": perm_denials,
     }
     with contextlib.suppress(OSError):
         (rdir / "meta.json").write_text(
@@ -280,19 +304,23 @@ def record_failed_round(
         "kind": kind,
         "timestamp": utc_now(),
         "backend": "qoder",
-        "model": model or "",
-        "effort": effort,
-        "role": role or "worker",
+        "model": (result.model if result is not None else model) or "",
+        "effort": (result.effort or effort) if result is not None else effort,
+        "role": (result.role if result is not None else role) or "worker",
         "native_session_id": native_sid,
         "exit_code": exit_code,
         "duration_ms": max(0, int(duration_ms)),
         "credits": delta_credits,
-        "cost_usd": None,
-        "num_turns": telemetry["assistant_turns"],
-        "native_model_keys": [],
-        "verified_effort": None,
-        "transcript_path": None,
-        "warnings": [],
+        "cost_usd": result.cost_usd if result is not None else None,
+        "num_turns": (
+            result.num_turns
+            if result is not None and result.num_turns is not None
+            else telemetry["assistant_turns"]
+        ),
+        "native_model_keys": list(result.native_model_keys) if result is not None else [],
+        "verified_effort": result.verified_effort if result is not None else None,
+        "transcript_path": result.transcript_path if result is not None else None,
+        "warnings": list(result.warnings) if result is not None else [],
         "parsed": {
             "status": "ERROR",
             "inferred": True,
@@ -302,7 +330,7 @@ def record_failed_round(
         },
         "gate": {},
         "prompt_path": str(rdir / "prompt.md"),
-        "response_path": "",
+        "response_path": response_path,
         "artifacts_dir": str(rdir),
         "assistant_turns": telemetry["assistant_turns"],
         "tool_calls": telemetry["tool_calls"],
@@ -310,7 +338,7 @@ def record_failed_round(
         "stdout_bytes": telemetry["stdout_bytes"],
         "error_code": exc.code,
         "error_message": exc.message,
-        "permission_denials_count": telemetry["permission_denials_count"],
+        "permission_denials_count": perm_denials,
     }
     if kind in ("timeout", "max_turns") and delta_credits is None:
         record["credits_unknown"] = True
@@ -323,7 +351,7 @@ def record_failed_round(
             "stdout_bytes": telemetry["stdout_bytes"],
             "error_code": exc.code,
             "error_message": exc.message,
-            "permission_denials_count": telemetry["permission_denials_count"],
+            "permission_denials_count": perm_denials,
         })
 
     ctx.job_record["rounds"].append(record)
@@ -346,8 +374,7 @@ def finalize_report(
     error_info: dict[str, Any] | None = None,
     inferred_verdict: bool = False,
 ) -> dict[str, Any]:
-    if touched_files:
-        ctx.patch_path = export_worktree_patch(ctx.exec_cwd, touched_files, ctx.run_dir / "changes.patch")
+    _sync_current_patch(ctx, touched_files)
     diff_stat = _git_diff_stat(ctx.exec_cwd, touched_files)
     verify_compact, _ = _format_verify_compact(ctx.last_verify_dict)
     wall_ms = round((time.perf_counter() - ctx.t_start) * 1000)
@@ -454,12 +481,11 @@ def handle_unhandled_exception(
                     ctx,
                     ctx.active_gate_baseline,
                     reviewer=ctx.active_gate_reviewer,
-                    prior_touched=ctx.job_record.get("touched_files") or [],
+                    prior_touched=ctx.exec_gate_touched if ctx.active_gate_reviewer else [],
                 )
                 ctx.job_record["touched_files"] = err_touched
-                if err_touched:
-                    ctx.patch_path = export_worktree_patch(ctx.exec_cwd, err_touched, ctx.run_dir / "changes.patch")
-                    ctx.job_record["patch_path"] = ctx.patch_path
+                _sync_current_patch(ctx, err_touched)
+                ctx.job_record["patch_path"] = ctx.patch_path
                 if not err_gate.passed:
                     gate_failed = True
                     error_info = _gate_error_info(
