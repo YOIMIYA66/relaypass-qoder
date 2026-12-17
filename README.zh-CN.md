@@ -10,7 +10,7 @@
 
 <p>
   <a href="https://github.com/YOIMIYA66/relaypass-qoder/actions/workflows/ci.yml"><img src="https://github.com/YOIMIYA66/relaypass-qoder/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
-  <a href="https://github.com/YOIMIYA66/relaypass"><img src="docs/assets/badges/relaypass-1-7.svg" alt="relaypass >= 1.7.1" height="20" /></a>
+  <a href="https://github.com/YOIMIYA66/relaypass"><img src="docs/assets/badges/relaypass-2-2.svg" alt="relaypass >= 2.2.0" height="20" /></a>
   <img src="docs/assets/badges/qoder-3-models-6-routes.svg" alt="Qoder: 3 Models · 6 Routes" height="20" />
   <img src="docs/assets/badges/python-3-11.svg" alt="Python 3.11+" height="20" />
   <img src="docs/assets/badges/platform-windows-macos-linux.svg" alt="Platforms" height="20" />
@@ -49,7 +49,7 @@ relaypass-qoder run --cwd /path/to/repo --allow "src/app.py" --allow "tests/test
       Fix 轮过滤非阻塞 <code>P3</code>/<code>LOW</code>（仅 <code>P3</code>/<code>LOW</code> 建议直接免返修交总控）；二审 <code>--resume</code> 暖复用增量复检；尾注补票每次尝试默认限 <code>1</code> 轮 / <code>90s</code>（瞬时断网允许 1 次恢复重试）；Verify 后自动同步工作区与门禁；支持 <code>reply &lt;run_id&gt;</code> 热续跑 <code>NEED_INPUT</code>。
     </td>
     <td width="50%" valign="top">
-      <strong>原生互通 <code>relaypass &gt;= 1.7.1</code> + 6 并发槽</strong><br />
+      <strong>原生互通 <code>relaypass &gt;= 2.2.0</code> + 6 并发槽</strong><br />
       默认 <code>max_concurrent = 6</code>，接入 <code>--block-secrets</code> / <code>--max-files-changed</code> / <code>--max-diff-lines</code> 内容门禁、<code>--stream-events</code> NDJSON 进度流与完整 <code>job.json</code>，直连 <code>relaypass apply</code>、<code>watch --job</code>、<code>report --format sarif</code> 与 <code>revert</code>。
     </td>
   </tr>
@@ -67,7 +67,7 @@ relaypass-qoder run --cwd /path/to/repo --allow "src/app.py" --allow "tests/test
 | **路由与容灾策略** | 每次手工拼参数 | 自行维护 `.relaypass.toml` | **冻结六路由矩阵** + 带着已有改动无缝 Fallback 交棒 + 防自审熔断 |
 | **返修成本控制** | 手工二次发问 | 将整份评审全文喂回自动修复 | **仅阻塞项（`P0–P2`）返修**（剥离 `P3`）、Stage 1 前置 `--verify-cmd`、Fix 重申作用域 |
 | **二审复检效率** | 手动重新全量审阅 | 冷启动零上下文重审 | **暖会话 `--resume` 只读复检**（仅看增量 diff）+ 反门柱移动 + 一轮廉价尾注补票 |
-| **机械安全门禁** | 仅靠交互权限确认 | allow/deny、git/日志哈希门禁、内容门禁 | **完整继承 `relaypass >= 1.7.1` 门禁** + `GATE_FAILED` 输出白名单内外文件明细 |
+| **机械安全门禁** | 仅靠交互权限确认 | allow/deny、git/日志哈希门禁、内容门禁 | **完整继承 `relaypass >= 2.2.0` 门禁** + `GATE_FAILED` 输出白名单内外文件明细 |
 | **遥测与并发槽** | 仅有原始会话 JSONL | `JobStore`（默认 4 槽）+ `stats` | **加锁 `trial_metrics.jsonl` + `JobStore` 双轨统计 + 默认 6 并发槽** |
 
 ---
@@ -191,7 +191,7 @@ relaypass-qoder run --cwd /path/to/repo --allow "src/app.py" --allow "tests/test
 
 ## 安装
 
-环境要求：Python `>= 3.11`、[`relaypass >= 1.7.1`](https://pypi.org/project/relaypass/) 与本机已登录的 `qodercli`。
+环境要求：Python `>= 3.11`、[`relaypass >= 2.2.0`](https://pypi.org/project/relaypass/) 与本机已登录的 `qodercli`。
 
 ### 方式一：直接从 GitHub 安装（推荐）
 
@@ -268,7 +268,7 @@ relaypass-qoder prune --keep-last 20 --dry-run --pretty
 > [!NOTE]
 > **默认自动清理说明**：内置配置默认开启 `auto_prune = true`（`prune_keep_last = 20`、`prune_max_age_days = 7`）与 `auto_prune_qoder_orphans = true`，单次任务结束后会自动清理超限的已完成任务目录及已确认的 `~/.qoder` 孤儿 transcript/日志。活跃并发槽、存活 worktree 以及 `need_input`/`blocked` 待处理任务默认受保护（单次跳过可加 `--no-auto-prune`，手动强制清理待处理任务可加 `prune --include-protected-states`）。
 
-### 联动中立 `relaypass >= 1.7.1` 工具链
+### 联动中立 `relaypass >= 2.2.0` 工具链
 
 `relaypass-qoder` 写入的 `job.json` 与 `events.jsonl` 完全符合 `relaypass schema job`，可直接调用主仓全部监控、报告与回滚命令：
 
@@ -316,7 +316,7 @@ relaypass doctor --state-dir ~/.config/relaypass-qoder/state --backend qoder --f
 
 - **为什么只支持三个模型？** 模型池刻意冻结在经本机 `qodercli` 实测验证过档位支持、超时可控且能形成跨家独立复核的三款模型（`DeepSeek-Flash`、`GLM-5.4`、`Qwen4-Max`）。
 - **如何自定义超时、并发槽或路由配置？** 将 `relaypass_qoder/profiles/qoder-cn-flagships.toml` 复制到 `~/.config/relaypass-qoder/qoder-cn-flagships.toml`（或设置 `RELAYPASS_QODER_PROFILE`），配置加载器会对类型、档位与白名单做 Fail-Loud 校验。
-- **使用子项目是否必须单独安装主项目 `relaypass`？** 不需要；`pip install` 会自动安装 `relaypass >= 1.7.1`，生成的 `job.json` 与 `events.jsonl` 可直接被 `relaypass` 全套命令消费。
+- **使用子项目是否必须单独安装主项目 `relaypass`？** 不需要；`pip install` 会自动安装 `relaypass >= 2.2.0`，生成的 `job.json` 与 `events.jsonl` 可直接被 `relaypass` 全套命令消费（含 `relaypass ui` 工作台、`relaypass hub` 协作中心与 `relaypass tunnel`）。
 - **哪些操作会消耗额外 Credits？** `probe`、`routes`、`stats`、`prune` 与 `ops` 均为 0 消耗；仅 `run`/`reply` 中的 Stage 1 执行、Stage 2 跨家复核、最多 1 轮自动 Fix，以及漏写尾注时的尾注补票（每次尝试默认 `1` 轮 / `90s`，瞬时断网允许 1 次恢复重试）会消耗额度。
 - **默认会清理哪些历史数据？** 默认按 `20` 条 / `7` 天清理已完成任务目录，并清理已确认的 `~/.qoder` 孤儿 transcript/日志；活跃槽位、存活 worktree 与 `need_input`/`blocked` 状态默认受保护，传入 `--no-auto-prune` 可关闭。
 - **原地编辑和独立 Worktree 如何选择？** 推荐使用 `--worktree-mode auto --protect-default-branch`：处于 `main`/`master` 或检测到同仓并发写入时自动建独立 worktree，已在任务分支/worktree 时不重复套娃。
@@ -331,7 +331,7 @@ relaypass doctor --state-dir ~/.config/relaypass-qoder/state --backend qoder --f
 ```text
 relaypass-qoder/
 ├── .github/workflows/
-│   ├── ci.yml                             # Ruff、mypy、最低依赖 relaypass==1.7.1、wheel 真实 CLI 冒烟、Ubuntu/Windows/macOS Py 3.11-3.13
+│   ├── ci.yml                             # Ruff、mypy、最低依赖 relaypass==2.2.0、wheel 真实 CLI 冒烟、Ubuntu/Windows/macOS Py 3.11-3.13
 │   └── release.yml                        # 基于 CHANGELOG.md 的 Tag 驱动 Draft GitHub Release 工作流
 ├── bin/relaypass-qoder.cmd                # Windows 防遮蔽启动器（-P -X utf8）
 ├── docs/assets/                           # 定制 Logo、自托管 SVG 徽章、Archify 中英双语亮/暗流程图
