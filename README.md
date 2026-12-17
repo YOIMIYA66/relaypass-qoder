@@ -10,7 +10,7 @@ Built as an opinionated companion extension on top of strictly neutral [`relaypa
 
 <p>
   <a href="https://github.com/YOIMIYA66/relaypass-qoder/actions/workflows/ci.yml"><img src="https://github.com/YOIMIYA66/relaypass-qoder/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
-  <a href="https://github.com/YOIMIYA66/relaypass"><img src="docs/assets/badges/relaypass-1-7.svg" alt="relaypass >= 1.7.1" height="20" /></a>
+  <a href="https://github.com/YOIMIYA66/relaypass"><img src="docs/assets/badges/relaypass-2-2.svg" alt="relaypass >= 2.2.0" height="20" /></a>
   <img src="docs/assets/badges/qoder-3-models-6-routes.svg" alt="Qoder: 3 Models · 6 Routes" height="20" />
   <img src="docs/assets/badges/python-3-11.svg" alt="Python 3.11+" height="20" />
   <img src="docs/assets/badges/platform-windows-macos-linux.svg" alt="Platforms" height="20" />
@@ -49,7 +49,7 @@ relaypass-qoder run --cwd /path/to/repo --allow "src/app.py" --allow "tests/test
       Filters <code>P3</code>/<code>LOW</code> advisories out of fix rounds (and skips auto-fix on <code>P3</code>/<code>LOW</code>-only reviews), warms Stage 2 re-review via <code>--resume</code> with an incremental fix diff, caps each trailer-clarification attempt to <code>1</code> turn / <code>90s</code> (with 1 transient-network retry), syncs post-verify workspace changes, and resumes <code>NEED_INPUT</code> jobs via <code>reply &lt;run_id&gt;</code>.
     </td>
     <td width="50%" valign="top">
-      <strong>Native <code>relaypass &gt;= 1.7.1</code> Interop &amp; 6 Slots</strong><br />
+      <strong>Native <code>relaypass &gt;= 2.2.0</code> Interop &amp; 6 Slots</strong><br />
       Ships with <code>max_concurrent = 6</code>, content gates (<code>--block-secrets</code>, <code>--max-files-changed</code>, <code>--max-diff-lines</code>), NDJSON <code>--stream-events</code>, and schema-valid <code>job.json</code> directly readable by <code>relaypass apply</code>, <code>watch --job</code>, <code>report --format sarif</code>, and <code>revert</code>.
     </td>
   </tr>
@@ -67,7 +67,7 @@ relaypass-qoder run --cwd /path/to/repo --allow "src/app.py" --allow "tests/test
 | **Route & Fallback Matrix** | Manual per-run flags | User-defined `.relaypass.toml` profiles | **Frozen 6-route decision matrix** with automatic partial-edit fallback handoff & anti-self-review breaker |
 | **Fix Round Cost Control** | Manual re-prompting | Feeds full review output into auto-fix | **Blocking-only (`P0–P2`) fix feedback** (strips `P3` bloat), pre-injected `--verify-cmd`, restated scope rules |
 | **Re-Review Efficiency** | Full manual re-audit | Cold-start zero-context re-review | **Warm `--resume` read-only re-review** on incremental fix diff + anti-goalpost-shifting + 1-turn trailer clarify |
-| **Mechanical Safety Gates** | CLI permission prompts only | Allow/deny globs, git/audit hash gates, content gates | **Inherits all `relaypass >= 1.7.1` gates** + `in_scope_files` / `out_of_scope_files` gate failure breakdown |
+| **Mechanical Safety Gates** | CLI permission prompts only | Allow/deny globs, git/audit hash gates, content gates | **Inherits all `relaypass >= 2.2.0` gates** + `in_scope_files` / `out_of_scope_files` gate failure breakdown |
 | **Telemetry & Multi-Slot Run** | Raw session JSONL only | `JobStore` (`max_concurrent=4` default) + `stats` | **Locked `trial_metrics.jsonl` + `JobStore` parity + 6 default concurrent slots** |
 
 ---
@@ -191,7 +191,7 @@ Does the task modify repository files?
 
 ## Installation
 
-Requires Python `>= 3.11`, [`relaypass >= 1.7.1`](https://pypi.org/project/relaypass/), and a local authenticated `qodercli` binary.
+Requires Python `>= 3.11`, [`relaypass >= 2.2.0`](https://pypi.org/project/relaypass/), and a local authenticated `qodercli` binary.
 
 ### Option 1: Install Directly from GitHub (Recommended)
 
@@ -268,7 +268,7 @@ relaypass-qoder prune --keep-last 20 --dry-run --pretty
 > [!NOTE]
 > **Default post-run pruning**: By default (`auto_prune = true`, `prune_keep_last = 20`, `prune_max_age_days = 7`, `auto_prune_qoder_orphans = true` in the bundled profile), completed job directories beyond the retention window and confirmed orphan `~/.qoder` transcripts/logs are pruned after each run. Active slots, live worktrees, and `need_input`/`blocked` jobs are protected by default (pass `--no-auto-prune` to disable post-run pruning, or `prune --include-protected-states` for manual force cleanup).
 
-### Companion `relaypass >= 1.7.1` Commands
+### Companion `relaypass >= 2.2.0` Commands
 
 Because `relaypass-qoder` writes schema-valid `job.json` and `events.jsonl` into `~/.config/relaypass-qoder/state`, all neutral `relaypass` inspection and recovery commands work directly against it:
 
@@ -316,7 +316,7 @@ relaypass doctor --state-dir ~/.config/relaypass-qoder/state --backend qoder --f
 
 - **Why only three models?** The pool is intentionally frozen to models empirically verified on local `qodercli` (`DeepSeek-Flash`, `GLM-5.4`, `Qwen4-Max`) with known reasoning-effort support, predictable timeouts, and cross-family review separation.
 - **How do I customize timeouts, limits, or routes?** Copy `relaypass_qoder/profiles/qoder-cn-flagships.toml` to `~/.config/relaypass-qoder/qoder-cn-flagships.toml` (or set `RELAYPASS_QODER_PROFILE`). The profile loader validates types, efforts, and allowlisted models fail-loud.
-- **Do I need to install `relaypass` separately?** No — `pip install` automatically installs `relaypass >= 1.7.1`, and `relaypass-qoder` writes standard `job.json` / `events.jsonl` files compatible with `relaypass` CLI commands.
+- **Do I need to install `relaypass` separately?** No — `pip install` automatically installs `relaypass >= 2.2.0`, and `relaypass-qoder` writes standard `job.json` / `events.jsonl` files compatible with `relaypass` CLI commands (including `relaypass ui`, `relaypass hub`, and `relaypass tunnel`).
 - **Which steps spend Qoder credits?** `probe`, `routes`, `stats`, `prune`, and `ops` spend `0` credits. `run` and `reply` spend credits on Stage 1 execution, Stage 2 independent review, optional fix round (max `1`), and trailer clarification (`1` turn / `90s` per attempt, with 1 transient-network retry) if the reviewer omits a verdict trailer.
 - **What does auto-prune delete vs protect?** It prunes completed jobs beyond `keep_last = 20` or `max_age_days = 7` (plus orphan `~/.qoder` transcripts/logs when `auto_prune_qoder_orphans = true`). It protects active slots, live worktrees, and `need_input`/`blocked` jobs by default.
 - **In-place edits vs git worktrees?** Use `--worktree-mode auto --protect-default-branch` to automatically isolate edits when on `main`/`master` or when peer workers share the same repo, without double-nesting pre-created task worktrees.
@@ -331,7 +331,7 @@ relaypass doctor --state-dir ~/.config/relaypass-qoder/state --backend qoder --f
 ```text
 relaypass-qoder/
 ├── .github/workflows/
-│   ├── ci.yml                             # Ruff, mypy, min-deps (relaypass==1.7.1), wheel CLI smoke, Ubuntu/Windows/macOS Py 3.11-3.13
+│   ├── ci.yml                             # Ruff, mypy, min-deps (relaypass==2.2.0), wheel CLI smoke, Ubuntu/Windows/macOS Py 3.11-3.13
 │   └── release.yml                        # Tag-driven Draft GitHub Release workflow backed by CHANGELOG.md
 ├── bin/relaypass-qoder.cmd                # Windows isolated launcher (-P -X utf8)
 ├── docs/assets/                           # Logo, self-hosted SVG badges, and Archify EN/ZH dark/light workflow SVGs

@@ -13,10 +13,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import relaypass.policy as _relaypass_policy
 from relaypass.adapters.base import BackendAdapter
 from relaypass.core import RelayError, RoundResult, utc_now
-from relaypass.policy import WorkspaceSnapshot, backup_pre_dirty_files, capture_snapshot
+from relaypass.policy import (
+    WorkspaceSnapshot,
+    backup_pre_dirty_files,
+    capture_snapshot,
+    resolve_worktree_decision,
+)
 from relaypass.store import JobStore
 
 from .config import QoderProfile, RouteSpec
@@ -29,9 +33,6 @@ from .telemetry import (
     _is_number,
     _result_permission_denials,
 )
-
-# Optional forward-compatible resolver; relaypass 1.7.1 has no such helper.
-_upstream_worktree_decision: Any = getattr(_relaypass_policy, "resolve_worktree_decision", None)
 
 
 def _git_stdout(cwd: Path, *args: str) -> str | None:
@@ -123,17 +124,16 @@ def _resolve_should_isolate(
     if mode == "always":
         return True, "forced"
     peer_writer = _has_peer_writer(store, rid, source_cwd)
-    if _upstream_worktree_decision is not None:  # pragma: no cover - absent on 1.7.1
-        try:
-            should_isolate, reason = _upstream_worktree_decision(
-                source_cwd,
-                worktree_mode=mode,
-                has_peer_writer=peer_writer,
-                role="worker",
-            )
-            return bool(should_isolate), str(reason or "upstream")
-        except Exception:  # noqa: BLE001, S110 -- fall back to the local resolver
-            pass
+    try:
+        should_isolate, reason = resolve_worktree_decision(
+            source_cwd,
+            worktree_mode=mode,
+            has_peer_writer=peer_writer,
+            role="worker",
+        )
+        return bool(should_isolate), str(reason or "upstream")
+    except Exception:  # noqa: BLE001, S110 -- fall back to the local resolver
+        pass
     if not _is_git_worktree_repo(source_cwd):
         return False, "non_git"
     if peer_writer:
