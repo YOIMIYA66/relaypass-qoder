@@ -74,6 +74,7 @@ description: Qoder three-model (DeepSeek-Flash, GLM-5.4, Qwen4-Max) six-route co
   - `--brief` 中绝不引用工作区外路径（如 `.gemini/.../scratch/...`、`/tmp/...`、`C:\...`）；`run` 会对检测到的外部绝对路径发出非阻塞 `external_brief_paths_warning` 阶段事件并写入 `RelayReport.preflight_warnings`，但引用本身仍应避免。
   - `--verify-cmd` 中的 `ruff`/`mypy` 必须收敛到 `--allow` 白名单文件（`mypy` 追加 `--follow-imports=silent`），避免追踪到白名单外基线与 `GATE_FAILED` 返工。
   - 单模块绿地功能 + 单元测试优先 `backend_and_debug`（`DeepSeek-Flash`，疑难加 `--hard`）；`perf_and_greenfield`（`GLM-5.4`）仅留给真正跨模块重型重构 / 性能优化。
+  - **派单语言**：默认用英文编写技术派单 brief、代码与 PR（涉及中文 UI 文案时直接用引号附精确原文；纯中文文档/业务讨论除外），与用户沟通和验收汇总一律用中文。
 - **智能 worktree 与默认分支保护**：`--worktree-mode {never,auto,always}`（默认读 profile，当前为 `never`）；`auto` 在默认分支（`main`/`master`/`origin/HEAD`）或检测到同一 cwd 活跃 peer worker 时自动隔离，已在非默认任务分支或 linked worktree 时绝不重复嵌套。`--protect-default-branch` 在解析为“默认分支原地编辑”时直接以 `default_branch_protected` 失败。
 - **扩展 `~/.qoder` 清理**：`prune --include-qoder-transcripts` 现在同时清理孤儿项目 transcript（含 0 个 `.jsonl` 的空壳目录，按保守的 `empty_min_age_seconds`）以及 `logs/sessions`、`logs/runs`、`file-history`、`tmp`；新增 `--qoder-config-dir` 与 `--keep-last-runs`（默认 50）。当 `policy.auto_prune_qoder_orphans = true` 时，任务完成后的自动清理钩子会一并触发，且清理异常绝不影响已完成任务。
 - **沙箱纯 CLI 效率工具（`relaypass-qoder ops`）**：内置零依赖纯标准库 CLI 子命令，无需额外 MCP 常驻进程或系统提示词工具表膨胀：
